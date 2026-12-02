@@ -117,6 +117,9 @@ def test_the_log_cannot_be_changed_through_the_api(client, cognito, method):
 
 def test_list_is_newest_first_with_user_email_and_filters(client, cognito, db_session):
     headers = bearer(token_for(client, "staff"))  # creates the staff user row
+    # Clear login audit row created by token_for so timeline assertions test the 3 synthetic rows below.
+    db_session.query(models.AuditLog).delete()
+    db_session.commit()
     staff = db_session.query(models.User).filter_by(email="staff@example.test").one()
     now = datetime.now(timezone.utc)
     rows = [

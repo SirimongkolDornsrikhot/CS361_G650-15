@@ -1,11 +1,22 @@
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.exceptions import RequestValidationError
+from sqlalchemy import text
 from starlette.exceptions import HTTPException
 
 from config import settings
 from database import engine, Base
+from imports_service import recover_stale_imports
+from logging_config import (
+    RequestContextMiddleware,
+    app_logger,
+    configure_logging,
+    request_id_ctx,
+)
+import migrate_v6
 from routers import health, partners, activities, documents
 from routers import auth as auth_routes
 from routers import audit_logs
@@ -13,10 +24,42 @@ from routers import exchange
 from routers import feedback, users, imports, exports, outcomes, insights, renewals, improvements
 import schemas
 
-# Create tables
-Base.metadata.create_all(bind=engine)
+STARTUP_ADVISORY_LOCK_ID = 6361006
 
-app = FastAPI(title="Partner Activity API")
+
+def run_startup_tasks(target_engine=engine) -> None:
+    """Run idempotent schema migrations, table creation, and startup recovery."""
+    configure_logging()
+    if target_engine.dialect.name == "postgresql":
+        with target_engine.connect() as lock_conn:
+            lock_conn.execute(
+                text("SELECT pg_advisory_lock(:lock_id)"),
+                {"lock_id": STARTUP_ADVISORY_LOCK_ID},
+            )
+            try:
+                migrate_v6.migrate(target_engine)
+                Base.metadata.create_all(bind=target_engine)
+                recover_stale_imports(target_engine=target_engine)
+            finally:
+                lock_conn.execute(
+                    text("SELECT pg_advisory_unlock(:lock_id)"),
+                    {"lock_id": STARTUP_ADVISORY_LOCK_ID},
+                )
+                lock_conn.commit()
+    else:
+        migrate_v6.migrate(target_engine)
+        Base.metadata.create_all(bind=target_engine)
+        recover_stale_imports(target_engine=target_engine)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    run_startup_tasks(engine)
+    yield
+
+
+configure_logging()
+app = FastAPI(title="Partner Activity API", lifespan=lifespan)
 
 # CORS origins are environment-driven so local/demo frontends can use the
 # same image without a code change.
@@ -26,9 +69,10 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
     allow_headers=["*"],
-    # Paging total for /audit-logs/ and the filename of CSV downloads.
-    expose_headers=["X-Total-Count", "Content-Disposition"],
+    # Paging total for /audit-logs/, filename of downloads, correlation ID, and rate-limit backoff.
+    expose_headers=["X-Total-Count", "Content-Disposition", "X-Request-ID", "Retry-After"],
 )
+app.add_middleware(RequestContextMiddleware)
 
 
 @app.exception_handler(HTTPException)
@@ -83,9 +127,22 @@ def _thai_message(error: dict) -> str:
 
 @app.exception_handler(Exception)
 async def generic_exception_handler(request: Request, exc: Exception):
+    req_id = getattr(request.state, "request_id", None) or request_id_ctx.get()
+    app_logger.exception(
+        "Unhandled exception on %s %s",
+        request.method,
+        request.url.path,
+        extra={
+            "request_id": req_id,
+            "method": request.method,
+            "path": request.url.path,
+        },
+    )
+    headers = {"X-Request-ID": req_id} if req_id else None
     return JSONResponse(
         status_code=500,
         content=schemas.ErrorResponse(detail="Internal server error").model_dump(),
+        headers=headers,
     )
 
 

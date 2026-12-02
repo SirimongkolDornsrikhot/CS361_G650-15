@@ -4,6 +4,10 @@ from functools import lru_cache
 
 class Settings(BaseSettings):
     DATABASE_URL: str = "sqlite:///./app.db"
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 10
+    DB_POOL_PRE_PING: bool = True
+    DB_POOL_RECYCLE: int = 1800
     API_HOST: str = "0.0.0.0"
     API_PORT: int = 8000
     DEBUG: bool = False
@@ -34,6 +38,9 @@ class Settings(BaseSettings):
     AUTH_BACKEND: str = "cognito"
     LOCAL_AUTH_SECRET: str = ""      # required when AUTH_BACKEND=local
     LOCAL_AUTH_TOKEN_MINUTES: int = 60
+    AUTH_LOGIN_FAIL_LIMIT: int = 5
+    AUTH_LOGIN_RATE_LIMIT: int = 120
+    AUTH_LOGIN_WINDOW_SECONDS: int = 60
 
     # Login (V3): users, passwords and role groups live in an Amazon Cognito
     # User Pool. These IDs are not secrets; the backend needs no AWS keys for

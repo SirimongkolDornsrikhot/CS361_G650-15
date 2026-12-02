@@ -19,7 +19,12 @@ import database
 import models
 import storage
 from config import settings
-from imports_service import FEEDBACK_COLUMNS, OUTCOME_COLUMNS, process_import_batch
+from imports_service import (
+    FEEDBACK_COLUMNS,
+    OUTCOME_COLUMNS,
+    process_import_batch,
+    recover_stale_imports,
+)
 
 router = APIRouter(prefix="/imports", tags=["imports"])
 MANAGER_ROLES = ("staff", "admin")

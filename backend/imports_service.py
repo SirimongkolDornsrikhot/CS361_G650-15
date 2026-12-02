@@ -7,14 +7,23 @@ Only whitelisted, non-identity fields are kept in ImportBatch.preview_data.
 
 import csv
 import io
+import logging
 import os
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any
 
+from sqlalchemy.orm import Session
+
 import models
 import storage
-from database import SessionLocal
+from database import SessionLocal, engine
+
+logger = logging.getLogger("pcsms.imports")
+
+STALE_IMPORT_ERROR_MESSAGE = (
+    "การประมวลผลหยุดชะงักระหว่างเซิร์ฟเวอร์รีสตาร์ท กรุณาอัปโหลดไฟล์ใหม่"
+)
 
 
 FEEDBACK_COLUMNS = (
@@ -350,3 +359,51 @@ def process_import_batch(batch_id: int) -> None:
                 # A failed cleanup is not allowed to hide the batch's validation result.
                 pass
         db.close()
+
+
+def recover_stale_imports(
+    db: Session | None = None,
+    *,
+    target_engine=None,
+) -> int:
+    """Mark ImportBatch rows stuck in 'processing' as 'failed' on startup."""
+    owns_session = db is None
+    session = db if db is not None else Session(bind=target_engine or engine)
+    try:
+        stale_batches = (
+            session.query(models.ImportBatch)
+            .filter(models.ImportBatch.status == "processing")
+            .all()
+        )
+        if not stale_batches:
+            return 0
+
+        recovered_ids: list[int] = []
+        for batch in stale_batches:
+            batch.status = "failed"
+            batch.total_rows = 0
+            batch.valid_rows = 0
+            batch.invalid_rows = 0
+            batch.preview_data = []
+            batch.errors = [{"row": None, "message": STALE_IMPORT_ERROR_MESSAGE}]
+            if batch.storage_key:
+                try:
+                    storage.delete_file(batch.storage_key)
+                except Exception:
+                    pass
+                batch.storage_key = None
+            recovered_ids.append(batch.id)
+
+        session.commit()
+        logger.warning(
+            "Recovered %d stale processing import batch(es): %s",
+            len(recovered_ids),
+            recovered_ids,
+        )
+        return len(recovered_ids)
+    except Exception:
+        session.rollback()
+        raise
+    finally:
+        if owns_session:
+            session.close()
