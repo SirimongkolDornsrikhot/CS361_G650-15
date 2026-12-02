@@ -1,4 +1,5 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from pydantic import TypeAdapter
 from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session, joinedload, selectinload, with_loader_criteria
 from datetime import date
@@ -6,6 +7,7 @@ from typing import List, Literal, Optional
 
 from public_visibility import partner_criteria, document_criteria
 
+from cache import activities_cache, clear_activities_cache
 import database
 import models
 import schemas
@@ -13,6 +15,7 @@ import auth
 import audit
 
 router = APIRouter(prefix="/activities", tags=["activities"])
+_ACTIVITY_LIST_ADAPTER = TypeAdapter(List[schemas.ActivityResponse])
 
 
 def _public_activity(activity: models.Activity) -> dict:
@@ -57,12 +60,34 @@ def list_published_activities(
     scope_level: Literal["program", "faculty", "university"] | None = None,
     date_from: date | None = None,
     date_to: date | None = None,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
     db: Session = Depends(database.get_db),
 ):
     """List, search and filter published activities."""
 
     if date_from and date_to and date_from > date_to:
         raise HTTPException(status_code=422, detail="date_from must not exceed date_to")
+
+    normalized_search = search.strip() if search and search.strip() else None
+    cache_key = (
+        normalized_search,
+        activity_type or None,
+        status or None,
+        scope_level,
+        date_from,
+        date_to,
+        limit,
+        offset,
+    )
+    cached = activities_cache.get(cache_key)
+    if cached is not None:
+        payload_bytes, total = cached
+        return Response(
+            content=payload_bytes,
+            media_type="application/json",
+            headers={"X-Total-Count": str(total)},
+        )
 
     query = (
         db.query(models.Activity)
@@ -77,8 +102,8 @@ def list_published_activities(
     )
 
     # Match only publicly eligible partner names, just as in the response.
-    if search and search.strip():
-        term = f"%{search.strip()}%"
+    if normalized_search:
+        term = f"%{normalized_search}%"
         query = query.filter(or_(
             models.Activity.name.ilike(term),
             models.Activity.partner.has(and_(
@@ -123,20 +148,33 @@ def list_published_activities(
             models.Activity.date <= date_to
         )
 
+    total = query.order_by(None).count()
     activities = (
         query
-        .order_by(models.Activity.date.asc())
+        .order_by(models.Activity.date.asc(), models.Activity.id.asc())
+        .offset(offset)
+        .limit(limit)
         .all()
     )
 
-    return [
-        _public_activity(activity)
+    payload = [
+        schemas.ActivityResponse.model_validate(_public_activity(activity))
         for activity in activities
     ]
+    payload_bytes = _ACTIVITY_LIST_ADAPTER.dump_json(payload, by_alias=True)
+    activities_cache.set(cache_key, (payload_bytes, total))
+    return Response(
+        content=payload_bytes,
+        media_type="application/json",
+        headers={"X-Total-Count": str(total)},
+    )
 
 
 @router.get("/manage", response_model=List[schemas.ActivityManageResponse])
 def list_managed_activities(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     user: models.User = Depends(auth.require_role("coordinator", "staff", "admin")),
 ):
@@ -145,7 +183,9 @@ def list_managed_activities(
         models.Activity.is_deleted.is_(False))
     if user.role == "coordinator":
         query = query.filter(models.Activity.owner_user_id == user.id)
-    return query.order_by(models.Activity.date.desc(), models.Activity.id.desc()).all()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    return query.order_by(models.Activity.date.desc(), models.Activity.id.desc()).offset(offset).limit(limit).all()
 
 
 @router.get(
@@ -215,6 +255,7 @@ def create_activity(
     db.flush()
     audit.record(db, user, "create", "activities", row.id, after=audit.snapshot(row))
     db.commit()
+    clear_activities_cache()
     db.refresh(row)
     return row
 
@@ -246,6 +287,7 @@ def update_activity(
         setattr(row, key, value)
     audit.record(db, user, "update", "activities", row.id, before=before, after=audit.snapshot(row))
     db.commit()
+    clear_activities_cache()
     db.refresh(row)
     return row
 
@@ -263,4 +305,5 @@ def delete_activity(
     row.is_published = False
     audit.record(db, user, "delete", "activities", row.id, before=before, after=audit.snapshot(row))
     db.commit()
+    clear_activities_cache()
     return None

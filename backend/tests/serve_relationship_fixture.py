@@ -6,9 +6,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ['DATABASE_URL'] = 'sqlite://'
 os.environ['STORAGE_BACKEND'] = 'local'
 from main import app
-from database import SessionLocal
+from database import Base, SessionLocal, engine
 from tests.test_relationships import partner, agreement, activity
 import uvicorn
+Base.metadata.create_all(bind=engine)
 with SessionLocal() as db:
     a, b, empty = partner('Audit Alpha'), partner('Audit Beta'), partner('Audit Empty')
     doc_empty = agreement('Audit Agreement Empty', None)

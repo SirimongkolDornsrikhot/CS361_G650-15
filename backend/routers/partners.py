@@ -1,9 +1,10 @@
-from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response, status
 from sqlalchemy.orm import Session, selectinload
 from typing import List, Literal, Optional
 
 import audit
 import auth
+from cache import clear_activities_cache
 import database
 import models
 import schemas
@@ -49,6 +50,9 @@ def list_partners(
     partner_type: Optional[str] = None,
     country: Optional[str] = None,
     scope_level: Optional[Literal["program", "faculty", "university"]] = None,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     current_user: Optional[models.User] = Depends(auth.optional_user),
 ):
@@ -79,20 +83,28 @@ def list_partners(
     if scope_level:
         query = query.filter(models.Partner.scope_level == scope_level)
 
-    partners = query.order_by(models.Partner.id.asc()).all()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    partners = query.order_by(models.Partner.id.asc()).offset(offset).limit(limit).all()
     return [_response(p, current_user) for p in partners]
 
 
 @router.get("/manage", response_model=List[schemas.PartnerResponse])
 def list_partners_for_linking(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     user: models.User = Depends(auth.require_role("coordinator", "staff", "admin")),
 ):
     """Every live partner, drafts included, so a new partner can get its first
     agreement or activity before it meets the public criteria."""
-    partners = db.query(models.Partner).options(selectinload(models.Partner.sources)).filter(
+    query = db.query(models.Partner).options(selectinload(models.Partner.sources)).filter(
         models.Partner.is_deleted == False
-    ).order_by(models.Partner.name.asc(), models.Partner.id.asc()).all()
+    )
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    partners = query.order_by(models.Partner.name.asc(), models.Partner.id.asc()).offset(offset).limit(limit).all()
     return [_response(p, user) for p in partners]
 
 
@@ -204,6 +216,7 @@ def create_partner(
         after["source_url"] = body.source_url
     audit.record(db, user, "create", "partners", partner.id, after=after)
     db.commit()
+    clear_activities_cache()
     db.refresh(partner)
     return _response(partner, user)
 
@@ -268,6 +281,7 @@ def update_partner(
         after["source_url"] = source_url
     audit.record(db, user, "update", "partners", partner.id, before=before_snapshot, after=after)
     db.commit()
+    clear_activities_cache()
     db.refresh(partner)
     return _response(partner, user)
 
@@ -303,4 +317,5 @@ def delete_partner(
 
     audit.record(db, user, "delete", "partners", partner.id, before=before_snapshot, after=audit.snapshot(partner))
     db.commit()
+    clear_activities_cache()
     return Response(status_code=status.HTTP_204_NO_CONTENT)

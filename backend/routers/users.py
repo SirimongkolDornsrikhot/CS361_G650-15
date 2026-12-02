@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 from typing import List
 
@@ -17,22 +17,34 @@ router = APIRouter(prefix="/users", tags=["users"])
 
 @router.get("/", response_model=List[schemas.UserResponse])
 def list_users(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     _user: models.User = Depends(auth.require_role("admin")),
 ):
     """Every account that has signed in, with role and last login."""
-    return db.query(models.User).order_by(models.User.email).all()
+    query = db.query(models.User)
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    return query.order_by(models.User.email, models.User.id).offset(offset).limit(limit).all()
 
 
 @router.get("/students", response_model=List[schemas.StudentOption])
 def list_students(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     _user: models.User = Depends(auth.require_role("coordinator", "staff", "admin")),
 ):
     """Active student accounts, for linking an exchange record to its student."""
-    return db.query(models.User).filter(
+    query = db.query(models.User).filter(
         models.User.role == "student", models.User.is_active.is_(True),
-    ).order_by(models.User.email).all()
+    )
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    return query.order_by(models.User.email, models.User.id).offset(offset).limit(limit).all()
 
 
 @router.get("/{user_id}", response_model=schemas.UserResponse)

@@ -8,7 +8,7 @@ they own. Improvements are not public. Feedback linked to an improvement is mark
 from datetime import date
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func, or_, select
 from sqlalchemy.orm import Session, selectinload
 
@@ -86,6 +86,9 @@ def _get_visible(db: Session, user: models.User, improvement_id: int) -> Improve
 
 @router.get("/feedback-options", response_model=List[schemas.ImprovementFeedback])
 def list_feedback_options(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     user: models.User = Depends(auth.require_role(*EDITOR_ROLES)),
 ):
@@ -93,7 +96,9 @@ def list_feedback_options(
     query = db.query(Feedback)
     if user.role == "coordinator":
         query = query.filter(coordinator_feedback_scope(user))
-    return query.order_by(Feedback.date.desc().nullslast(), Feedback.id.desc()).all()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    return query.order_by(Feedback.date.desc().nullslast(), Feedback.id.desc()).offset(offset).limit(limit).all()
 
 
 @router.get("/", response_model=List[schemas.ImprovementResponse])
@@ -101,6 +106,9 @@ def list_improvements(
     feedback_id: Optional[int] = None,
     status: Optional[schemas.ImprovementStatus] = None,
     year: Optional[int] = None,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     user: models.User = Depends(auth.require_role(*EDITOR_ROLES)),
 ):
@@ -113,7 +121,9 @@ def list_improvements(
     if year is not None:
         year_date = _year_column()
         query = query.filter(year_date >= date(year, 1, 1), year_date <= date(year, 12, 31))
-    return query.order_by(Improvement.action_date.desc().nullslast(), Improvement.id.desc()).all()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    return query.order_by(Improvement.action_date.desc().nullslast(), Improvement.id.desc()).offset(offset).limit(limit).all()
 
 
 @router.get("/{improvement_id}", response_model=schemas.ImprovementResponse)

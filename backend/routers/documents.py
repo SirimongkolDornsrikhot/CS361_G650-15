@@ -1,8 +1,8 @@
 import time
 from datetime import date
 from urllib.parse import quote
-from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
-from fastapi.responses import Response
+from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
+from fastapi.responses import Response, StreamingResponse
 from sqlalchemy.orm import Session, joinedload, selectinload, with_loader_criteria
 from typing import List, Literal, Optional
 from sqlalchemy import and_, or_
@@ -10,6 +10,7 @@ from public_visibility import attach_verified_source, document_criteria, documen
 
 import audit
 import auth
+from cache import clear_activities_cache
 import database
 import models
 import schemas
@@ -48,6 +49,9 @@ def list_documents(
     doc_type: str | None = None, date_from: date | None = None,
     date_to: date | None = None,
     scope_level: Literal["program", "faculty", "university"] | None = None,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
 ):
     """Inclusive overlap with the agreement's effective period.
@@ -75,7 +79,10 @@ def list_documents(
         query = query.filter(models.Document.expiry_date >= date_from)
     if date_to:
         query = query.filter(models.Document.effective_date <= date_to)
-    return [_response(doc) for doc in query.order_by(models.Document.id.desc()).all()]
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    rows = query.order_by(models.Document.id.desc()).offset(offset).limit(limit).all()
+    return [_response(doc) for doc in rows]
 
 
 def _can_manage(doc: models.Document, user: models.User) -> bool:
@@ -114,6 +121,9 @@ def _manage_response(doc: models.Document) -> schemas.DocumentManageResponse:
 
 @router.get("/manage", response_model=List[schemas.DocumentManageResponse])
 def list_managed_documents(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     user: models.User = Depends(auth.require_role("coordinator", "staff", "admin")),
 ):
@@ -124,7 +134,10 @@ def list_managed_documents(
     ).filter(models.Document.is_deleted.is_(False))
     if user.role == "coordinator":
         query = query.filter(models.Document.owner_user_id == user.id)
-    return [_manage_response(doc) for doc in query.order_by(models.Document.id.desc()).all()]
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    rows = query.order_by(models.Document.id.desc()).offset(offset).limit(limit).all()
+    return [_manage_response(doc) for doc in rows]
 
 
 @router.get("/{document_id}", response_model=schemas.DocumentResponse,
@@ -146,6 +159,25 @@ def get_document(
     return _response(doc)
 
 
+def _pdf_stream_response(doc: models.Document) -> StreamingResponse:
+    try:
+        chunks = storage.stream_file(doc.storage_key)
+    except StorageError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+
+    filename = doc.file_name or doc.storage_key.rsplit("/", 1)[-1]
+    return StreamingResponse(
+        chunks,
+        media_type=doc.mime_type or "application/pdf",
+        headers={
+            "Content-Disposition": (
+                f"attachment; filename=\"document-{doc.id}.pdf\"; "
+                f"filename*=UTF-8''{quote(filename, safe='')}"
+            )
+        },
+    )
+
+
 @router.get("/{document_id}/download")
 def download_document(document_id: int, db: Session = Depends(database.get_db)):
     """Download a document by streaming its bytes from the storage backend."""
@@ -156,17 +188,7 @@ def download_document(document_id: int, db: Session = Depends(database.get_db)):
     if doc is None or not doc.storage_key:
         raise HTTPException(status_code=404, detail="Document not found")
 
-    try:
-        data = storage.get_file(doc.storage_key)
-    except StorageError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-
-    filename = doc.file_name or doc.storage_key.rsplit("/", 1)[-1]
-    return Response(
-        content=data,
-        media_type=doc.mime_type or "application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=\"document-{doc.id}.pdf\"; filename*=UTF-8''{quote(filename, safe='')}"},
-    )
+    return _pdf_stream_response(doc)
 
 
 # ------------------------------------------------------------- V3-3 writes
@@ -214,6 +236,7 @@ def create_document(
     db.flush()
     audit.record(db, user, "create", "documents", doc.id, after=audit.snapshot(doc))
     db.commit()
+    clear_activities_cache()
     db.refresh(doc)
     return _manage_response(doc)
 
@@ -241,6 +264,7 @@ def update_document(
     _validate_fields(db, doc)
     audit.record(db, user, "update", "documents", doc.id, before=before, after=audit.snapshot(doc))
     db.commit()
+    clear_activities_cache()
     db.refresh(doc)
     return _manage_response(doc)
 
@@ -256,6 +280,7 @@ def delete_document(
     doc.is_published = False
     audit.record(db, user, "delete", "documents", doc.id, before=before, after=audit.snapshot(doc))
     db.commit()
+    clear_activities_cache()
     return None
 
 
@@ -275,6 +300,7 @@ def transition_document(
     audit.record(db, user, body.status if body.status == "approved" else "transition", "documents",
                  doc.id, before=before, after=audit.snapshot(doc))
     db.commit()
+    clear_activities_cache()
     db.refresh(doc)
     return _manage_response(doc)
 
@@ -306,6 +332,7 @@ def review_cstu_status(
         after["source_url"] = body.source_url
     audit.record(db, user, "cstu_review", "documents", doc.id, before=before, after=after)
     db.commit()
+    clear_activities_cache()
     db.refresh(doc)
     return _manage_response(doc)
 
@@ -318,6 +345,7 @@ def _set_published(db, document_id: int, user: models.User, published: bool):
         audit.record(db, user, "publish" if published else "unpublish", "documents", doc.id,
                      before=before, after=audit.snapshot(doc))
         db.commit()
+        clear_activities_cache()
         db.refresh(doc)
     return _manage_response(doc)
 
@@ -377,6 +405,7 @@ def upload_document_file(
     except Exception:
         storage.delete_file(key)
         raise
+    clear_activities_cache()
     if old_key and old_key != key:
         storage.delete_file(old_key)  # only after the new file is saved and committed
     db.refresh(doc)
@@ -418,12 +447,4 @@ def signed_download(document_id: int, expires: int, signature: str, db: Session 
         raise HTTPException(status_code=404, detail="Document not found")
     if not storage.verify_local(doc.storage_key, expires, signature):
         raise HTTPException(status_code=403, detail="Link is invalid or has expired")
-    try:
-        data = storage.get_file(doc.storage_key)
-    except StorageError as e:
-        raise HTTPException(status_code=404, detail=str(e))
-    filename = doc.file_name or doc.storage_key.rsplit("/", 1)[-1]
-    return Response(
-        content=data, media_type=doc.mime_type or "application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=\"document-{doc.id}.pdf\"; filename*=UTF-8''{quote(filename, safe='')}"},
-    )
+    return _pdf_stream_response(doc)
