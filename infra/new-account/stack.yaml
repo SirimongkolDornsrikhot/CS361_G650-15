@@ -55,6 +55,25 @@ Parameters:
   DbName:
     Type: String
     Default: cstu_demo
+  LogRetentionDays:
+    Type: Number
+    Default: 14
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90]
+    Description: CloudWatch Logs retention period in days for container logs.
+  EnableBudget:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+    Description: Set to true (with BudgetAlertEmail) to create a monthly AWS Budget alert.
+  BudgetLimitUsd:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: Monthly cost threshold (USD) for the optional AWS Budget alert.
+  BudgetAlertEmail:
+    Type: String
+    Default: ''
+    Description: Email address for AWS Budget alerts (required when EnableBudget=true).
 
 Conditions:
   # IAM roles are conditional only because Learner Lab forbids creating them.
@@ -62,6 +81,10 @@ Conditions:
   CreateAppRole: !Equals [!Ref LabMode, 'false']
   # Local auth is an explicit fallback; Cognito remains the default.
   UseLocalAuth: !Equals [!Ref AuthBackend, 'local']
+  # Gate Budget creation on explicit opt-in and non-empty email (Learner Lab SCP safety).
+  CreateBudget: !And
+    - !Equals [!Ref EnableBudget, 'true']
+    - !Not [!Equals [!Ref BudgetAlertEmail, '']]
 
 Resources:
   # --- Network: one VPC with one public subnet ------------------------------
@@ -102,8 +125,8 @@ Resources:
     Type: AWS::EC2::SubnetRouteTableAssociation
     Properties: { SubnetId: !Ref Subnet, RouteTableId: !Ref RouteTable }
 
-  # The frontend and API are reached from the internet; the API port stays open.
-  # Port 3000 is the fallback frontend served from this instance.
+  # Only HTTP/HTTPS (Caddy edge on 80/443) are exposed to the internet;
+  # backend (8000) and frontend (3000) bind to 127.0.0.1 and talk over Docker.
   # PostgreSQL is never published: it is reachable only on the Docker network.
   # No SSH: the instance is managed through SSM Session Manager / Run Command.
   AppSecurityGroup:
@@ -114,8 +137,6 @@ Resources:
       SecurityGroupIngress:
         - { IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0 }
         - { IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0 }
-        - { IpProtocol: tcp, FromPort: 8000, ToPort: 8000, CidrIp: 0.0.0.0/0 }
-        - { IpProtocol: tcp, FromPort: 3000, ToPort: 3000, CidrIp: 0.0.0.0/0 }
 
   # --- Storage: uploaded PDFs and database backups ---------------------------
   DocsBucket:
@@ -199,6 +220,15 @@ Resources:
               - Effect: Allow
                 Action: cloudwatch:PutMetricData
                 Resource: '*'
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogGroup
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                  - logs:DescribeLogStreams
+                Resource:
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/*'
+                  - !Sub 'arn:aws:logs:${AWS::Region}:${AWS::AccountId}:log-group:/${ProjectName}/*:log-stream:*'
               - Effect: Allow
                 Action: sns:Publish
                 Resource: !Sub 'arn:aws:sns:${AWS::Region}:${AWS::AccountId}:${ProjectName}-backup-alerts'
@@ -311,13 +341,131 @@ Resources:
     Properties:
       Name: !Sub '${ConfigPrefix}/api_base_url'
       Type: String
-      Value: !Sub 'http://${AppAddress}:8000'
+      Value: !Sub 'https://${AppAddress}.sslip.io'
+  ConfigLogGroupName:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub '${ConfigPrefix}/log_group_name'
+      Type: String
+      Value: !Ref AppLogGroup
+
+  # --- Observability & cost guardrails ---------------------------------------
+  AppLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/${ProjectName}/app'
+      RetentionInDays: !Ref LogRetentionDays
+
+  AppDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub '${ProjectName}-overview'
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  ["AWS/EC2", "CPUUtilization", "InstanceId", "${AppInstance}"],
+                  ["AWS/EC2", "CPUCreditBalance", "InstanceId", "${AppInstance}", {"yAxis": "right"}]
+                ],
+                "period": 300,
+                "stat": "Average",
+                "region": "${AWS::Region}",
+                "title": "EC2 CPU & Credit Balance"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 12,
+              "y": 0,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  ["AWS/EC2", "NetworkIn", "InstanceId", "${AppInstance}"],
+                  ["AWS/EC2", "NetworkOut", "InstanceId", "${AppInstance}"],
+                  ["AWS/EC2", "StatusCheckFailed", "InstanceId", "${AppInstance}", {"yAxis": "right", "stat": "Maximum"}]
+                ],
+                "period": 300,
+                "stat": "Sum",
+                "region": "${AWS::Region}",
+                "title": "EC2 Network & Status Checks"
+              }
+            },
+            {
+              "type": "metric",
+              "x": 0,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "metrics": [
+                  ["CS361/Backup", "BackupSuccess"]
+                ],
+                "period": 86400,
+                "stat": "Minimum",
+                "region": "${AWS::Region}",
+                "title": "Daily Backup Success"
+              }
+            },
+            {
+              "type": "log",
+              "x": 12,
+              "y": 6,
+              "width": 12,
+              "height": 6,
+              "properties": {
+                "query": "SOURCE '/${ProjectName}/app' | fields @timestamp, @message | sort @timestamp desc | limit 50",
+                "region": "${AWS::Region}",
+                "title": "Application Logs (/${ProjectName}/app)",
+                "view": "table"
+              }
+            }
+          ]
+        }
+
+  MonthlyBudget:
+    Type: AWS::Budgets::Budget
+    Condition: CreateBudget
+    Properties:
+      Budget:
+        BudgetName: !Sub '${ProjectName}-monthly-budget'
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetLimitUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetAlertEmail
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - SubscriptionType: EMAIL
+              Address: !Ref BudgetAlertEmail
 
 Outputs:
   InstanceId:
     Value: !Ref AppInstance
+  PublicIp:
+    Value: !Ref AppAddress
   ApiBaseUrl:
-    Value: !Sub 'http://${AppAddress}:8000'
+    Value: !Sub 'https://${AppAddress}.sslip.io'
   BucketName:
     Value: !Ref DocsBucket
   DbSecretArn:
@@ -327,12 +475,14 @@ Outputs:
     Value: !Ref LocalAuthSecret
   ConfigPrefix:
     Value: !Ref ConfigPrefix
+  LogGroupName:
+    Value: !Ref AppLogGroup
   InstanceProfileName:
     Value: !If [CreateAppRole, !Ref AppInstanceProfile, !Ref InstanceProfileName]
   SecurityGroupId:
     Value: !Ref AppSecurityGroup
   FrontendUrl:
-    Value: !Sub 'http://${AppAddress}:3000'
+    Value: !Sub 'https://${AppAddress}.sslip.io'
   # The backup stack needs this ARN; LabMode falls back to the pre-created LabRole.
   SchedulerRoleArn:
     Value: !If [CreateAppRole, !GetAtt BackupSchedulerRole.Arn, !Sub 'arn:aws:iam::${AWS::AccountId}:role/LabRole']
