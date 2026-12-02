@@ -4,7 +4,7 @@
 // them with Cognito or the local-auth backend; the browser only ever holds the
 // short-lived access token.
 
-import { ApiError, apiBase } from "@/lib/api";
+import { ApiError, apiBase, parseRetryAfter } from "@/lib/api";
 
 export type BackendRole = "public" | "student" | "coordinator" | "staff" | "admin";
 
@@ -35,7 +35,7 @@ async function call<T>(path: string, init: RequestInit): Promise<T> {
     if (!res.ok) {
       let detail = `HTTP ${res.status}`;
       try { detail = (await res.json()).detail ?? detail; } catch {}
-      throw new ApiError(detail, res.status);
+      throw new ApiError(detail, res.status, parseRetryAfter(res));
     }
     return (res.status === 204 ? undefined : await res.json()) as T;
   } catch (error) {

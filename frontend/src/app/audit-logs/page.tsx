@@ -43,6 +43,9 @@ const ACTION_LABELS: Record<string, string> = {
   publish: "เผยแพร่", unpublish: "หยุดเผยแพร่", upload: "อัปโหลดไฟล์", replace_file: "เปลี่ยนไฟล์",
   renewal_decision: "พิจารณาต่ออายุ", commit_import: "ยืนยันนำเข้า", rollback_import: "ย้อนการนำเข้า",
   change_password: "เปลี่ยนรหัสผ่าน",
+  login: "เข้าสู่ระบบ",
+  login_failed: "เข้าสู่ระบบไม่สำเร็จ",
+  logout: "ออกจากระบบ",
 };
 
 const inputClass =

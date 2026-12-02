@@ -53,6 +53,14 @@ COGNITO_STACK="${COGNITO_STACK:-$STACK-cognito}"
 BACKUP_STACK="${BACKUP_STACK:-$STACK-backup}"
 REPOSITORY="${REPOSITORY:-https://github.com/sirimongkol0/CS361_G650-15}"
 BRANCH_NAME="${BRANCH_NAME:-main}"
+BACKEND_MEMORY="${BACKEND_MEMORY:-384m}"
+FRONTEND_MEMORY="${FRONTEND_MEMORY:-256m}"
+CADDY_MEMORY="${CADDY_MEMORY:-128m}"
+LOG_DRIVER="${LOG_DRIVER:-auto}"            # auto | awslogs | json-file
+LOG_GROUP="${LOG_GROUP:-}"                  # override; resolved from stack/SSM if empty
+[[ "$LOG_DRIVER" == auto || "$LOG_DRIVER" == awslogs || "$LOG_DRIVER" == json-file ]] || {
+  echo "LOG_DRIVER must be auto, awslogs, or json-file" >&2; exit 2
+}
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
 BASE_TEMPLATE="$ROOT/infra/new-account/stack.yaml"
@@ -100,6 +108,82 @@ output() { output_from "$STACK" "$1"; }
 need() {
   local value=$1 label=$2
   [[ -n "$value" && "$value" != "None" ]] || die "$label not found; run the previous step with --apply"
+}
+
+resolve_site_domain() {
+  local site ip url host
+  if [[ -n "${SITE_DOMAIN:-}" ]]; then
+    site="$SITE_DOMAIN"
+  else
+    ip=$(output PublicIp)
+    if [[ -n "$ip" && "$ip" != "None" ]]; then
+      site="${ip}.sslip.io"
+    else
+      url=$(output ApiBaseUrl)
+      [[ -n "$url" && "$url" != "None" ]] || url=$(output FrontendUrl)
+      [[ -n "$url" && "$url" != "None" ]] || return 1
+      host=$(printf '%s' "$url" | sed -E 's#^https?://##; s#/.*$##; s#:[0-9]+$##')
+      [[ -n "$host" ]] || return 1
+      if [[ "$host" == *.sslip.io ]]; then
+        site="$host"
+      else
+        site="${host}.sslip.io"
+      fi
+    fi
+  fi
+  [[ "$site" =~ ^[A-Za-z0-9.-]+$ ]] || die "SITE_DOMAIN must be a hostname"
+  printf '%s\n' "$site"
+}
+
+resolve_log_group() {
+  local lg
+  if [[ -n "${LOG_GROUP:-}" ]]; then
+    printf '%s\n' "$LOG_GROUP"
+    return 0
+  fi
+  lg=$(output LogGroupName)
+  if [[ -n "$lg" && "$lg" != "None" ]]; then
+    printf '%s\n' "$lg"
+    return 0
+  fi
+  lg=$(aws ssm get-parameter --name "$CONFIG_PREFIX/log_group_name" --region "$AWS_REGION" \
+    --query Parameter.Value --output text 2>/dev/null || true)
+  if [[ -n "$lg" && "$lg" != "None" ]]; then
+    printf '%s\n' "$lg"
+    return 0
+  fi
+  printf '/%s/app\n' "$PROJECT_NAME"
+}
+
+remote_log_opts_fn() {
+  local log_group=$1
+  cat <<EOF
+LOG_DRIVER_MODE='$LOG_DRIVER'
+LOG_GROUP_NAME='$log_group'
+LOG_ARGS=()
+log_opts_for() {
+  local stream=\$1 probe_img=\$2
+  LOG_ARGS=()
+  if [[ "\$LOG_DRIVER_MODE" == "json-file" ]]; then
+    LOG_ARGS=(--log-driver json-file --log-opt max-size=10m --log-opt max-file=3)
+    return 0
+  fi
+  if docker run --rm --entrypoint /bin/sh --log-driver awslogs \
+      --log-opt "awslogs-region=$AWS_REGION" \
+      --log-opt "awslogs-group=\$LOG_GROUP_NAME" \
+      --log-opt "awslogs-stream=probe-\$(date +%s)-\$\$" \
+      --log-opt awslogs-create-group=true \
+      "\$probe_img" -c true >/dev/null 2>&1; then
+    LOG_ARGS=(--log-driver awslogs --log-opt "awslogs-region=$AWS_REGION" --log-opt "awslogs-group=\$LOG_GROUP_NAME" --log-opt "awslogs-stream=\$stream" --log-opt awslogs-create-group=true)
+  elif [[ "\$LOG_DRIVER_MODE" == "awslogs" ]]; then
+    echo "ERROR: LOG_DRIVER=awslogs requested but awslogs probe failed for group \$LOG_GROUP_NAME" >&2
+    exit 1
+  else
+    echo "WARNING: awslogs unavailable for \$LOG_GROUP_NAME; falling back to json-file" >&2
+    LOG_ARGS=(--log-driver json-file --log-opt max-size=10m --log-opt max-file=3)
+  fi
+}
+EOF
 }
 
 cognito_ids() {
@@ -266,56 +350,103 @@ step_frontend() {
     echo "Re-run with: $0 frontend --apply"
     return 0
   fi
-  local bucket instance key version
+  local bucket instance key version site log_group log_fn
   bucket=$(output BucketName); need "$bucket" "BucketName"
   instance=$(output InstanceId); need "$instance" "InstanceId"
+  site=$(resolve_site_domain || true)
+  log_group=$(resolve_log_group)
+  log_fn=$(remote_log_opts_fn "$log_group")
   version=$(date -u +%Y%m%d%H%M%S)
   key="deploy/frontend-$version.tgz"
   archive_to_s3 frontend "$key" "$bucket" "$version"
-  log "Building and starting the EC2/Docker frontend (port 3000)"
+  log "Building and starting the EC2/Docker frontend (127.0.0.1:3000)"
   run_remote "$(cat <<EOF
 set -euo pipefail
 cd /opt/cs361
+$log_fn
 aws s3 cp "s3://$bucket/$key" frontend.tgz --region $AWS_REGION
 rm -rf frontend && tar xzf frontend.tgz
+docker network inspect cs361 >/dev/null 2>&1 || docker network create cs361
+if docker inspect cs361-frontend >/dev/null 2>&1; then
+  PREV_ID=\$(docker inspect -f '{{.Image}}' cs361-frontend 2>/dev/null || true)
+  if [[ -n "\$PREV_ID" ]]; then
+    docker tag "\$PREV_ID" cs361-frontend:previous 2>/dev/null || true
+  fi
+fi
 docker build -q -t cs361-frontend:$version \
   --build-arg NEXT_PUBLIC_API_URL=/api/v1 \
   --build-arg NEXT_PUBLIC_API_BROWSER_URL=/api/v1 \
   --build-arg API_PROXY_TARGET=http://cs361-backend:8000 \
   --build-arg NEXT_PUBLIC_DEMO_MODE=false \
   frontend
-docker rm -f cs361-frontend 2>/dev/null || true
-docker run -d --name cs361-frontend --network cs361 --restart unless-stopped \
-  -p 3000:3000 cs361-frontend:$version
+log_opts_for cs361-frontend "cs361-frontend:$version"
+start_frontend() {
+  local img=\$1
+  docker rm -f cs361-frontend 2>/dev/null || true
+  docker run -d --name cs361-frontend --network cs361 --restart unless-stopped \
+    --memory '$FRONTEND_MEMORY' "\${LOG_ARGS[@]}" \
+    -p 127.0.0.1:3000:3000 "\$img"
+}
+start_frontend "cs361-frontend:$version"
 for i in \$(seq 1 60); do
-  curl -fsS http://localhost:3000/dashboard/public >/dev/null && echo "frontend ready" && exit 0
+  if curl -fsS http://127.0.0.1:3000/dashboard/public >/dev/null; then
+    echo "frontend ready"
+    rm -f /opt/cs361/frontend.tgz
+    for old_ref in \$(docker images --format '{{.Repository}}:{{.Tag}}' cs361-frontend); do
+      case "\$old_ref" in
+        "cs361-frontend:$version"|"cs361-frontend:previous"|*":<none>") ;;
+        *) docker rmi "\$old_ref" >/dev/null 2>&1 || true ;;
+      esac
+    done
+    docker image prune -f >/dev/null 2>&1 || true
+    exit 0
+  fi
   sleep 2
 done
-docker logs --tail 50 cs361-frontend
+docker logs --tail 50 cs361-frontend >&2 || true
+if docker image inspect cs361-frontend:previous >/dev/null 2>&1; then
+  echo "WARNING: cs361-frontend:$version failed healthcheck; rolling back to cs361-frontend:previous" >&2
+  start_frontend cs361-frontend:previous
+  for i in \$(seq 1 30); do
+    if curl -fsS http://127.0.0.1:3000/dashboard/public >/dev/null; then
+      echo "Rollback to cs361-frontend:previous succeeded" >&2
+      break
+    fi
+    sleep 2
+  done
+fi
 exit 1
 EOF
 )" "deploy frontend $version"
-  log "Fallback frontend: $(output FrontendUrl)"
+  if [[ -n "$site" ]]; then
+    log "Frontend internal: 127.0.0.1:3000 (HTTPS edge: https://$site/dashboard/public)"
+  else
+    log "Frontend internal: 127.0.0.1:3000"
+  fi
 }
 
 # HTTPS edge: Caddy terminates TLS for the fallback frontend. The frontend
 # already proxies /api/v1 to the backend on the Docker network, so the API port
 # does not need to be exposed to the browser.
 step_tls() {
-  local api host site caddyfile
-  api=$(output ApiBaseUrl); need "$api" "ApiBaseUrl"
-  host=$(printf '%s' "$api" | sed -E 's#^https?://##; s#:[0-9]+$##')
-  site="${SITE_DOMAIN:-$host.sslip.io}"
-  [[ "$site" =~ ^[A-Za-z0-9.-]+$ ]] || die "SITE_DOMAIN must be a hostname"
+  local site caddyfile log_group log_fn
+  site=$(resolve_site_domain || true)
+  need "$site" "SITE_DOMAIN / PublicIp / ApiBaseUrl"
+  log_group=$(resolve_log_group)
+  log_fn=$(remote_log_opts_fn "$log_group")
   caddyfile=$(base64 -w0 "$ROOT/infra/new-account/Caddyfile" 2>/dev/null || base64 "$ROOT/infra/new-account/Caddyfile" | tr -d '\n')
   log "Starting Caddy for https://$site"
   run_remote "$(cat <<EOF
 set -euo pipefail
+$log_fn
 docker inspect cs361-frontend >/dev/null 2>&1 || { echo "cs361-frontend container not found; run frontend --apply first" >&2; exit 1; }
 mkdir -p /opt/cs361/caddy/data /opt/cs361/caddy/config
 echo '$caddyfile' | base64 -d > /opt/cs361/Caddyfile
+docker pull -q caddy:2-alpine >/dev/null 2>&1 || true
+log_opts_for cs361-caddy caddy:2-alpine
 docker rm -f cs361-caddy 2>/dev/null || true
 docker run -d --name cs361-caddy --network cs361 --restart unless-stopped \
+  --memory '$CADDY_MEMORY' "\${LOG_ARGS[@]}" \
   -p 80:80 -p 443:443 \
   -e SITE_DOMAIN='$site' \
   -v /opt/cs361/caddy/data:/data \
@@ -326,7 +457,7 @@ for i in \$(seq 1 60); do
   curl -fsS "https://$site/dashboard/public" >/dev/null && echo "HTTPS ready: https://$site" && exit 0
   sleep 5
 done
-docker logs --tail 80 cs361-caddy
+docker logs --tail 80 cs361-caddy >&2 || true
 exit 1
 EOF
 )" "start Caddy TLS"
@@ -334,23 +465,26 @@ EOF
 }
 
 step_backend() {
-  [[ -n "${CORS_ORIGINS:-}" ]] || echo "WARNING: CORS_ORIGINS is not set; the backend will use the EC2 frontend URL or the SSM default."
+  [[ -n "${CORS_ORIGINS:-}" ]] || echo "WARNING: CORS_ORIGINS is not set; the backend will allow https://<SITE_DOMAIN>, http://localhost:3000, and any valid SSM origins."
   if [[ "$AUTH_BACKEND" == local ]]; then
     POOL_ID=""; CLIENT_ID=""
   else
     cognito_ids
   fi
-  local bucket key version frontend_url
+  local bucket key version site log_group log_fn
   bucket=$(output BucketName); need "$bucket" "BucketName"
   version=$(date -u +%Y%m%d%H%M%S)
   key="deploy/backend-$version.tgz"
   archive_to_s3 backend "$key" "$bucket" "$version"
-  frontend_url=$(output FrontendUrl)
+  site=$(resolve_site_domain || true)
+  log_group=$(resolve_log_group)
+  log_fn=$(remote_log_opts_fn "$log_group")
 
   log "Starting PostgreSQL and the API (config from SSM + Secrets Manager)"
   run_remote "$(cat <<EOF
 set -euo pipefail
 cd /opt/cs361
+$log_fn
 aws s3 cp "s3://$bucket/$key" app.tgz --region $AWS_REGION
 rm -rf backend && tar xzf app.tgz
 umask 077
@@ -375,7 +509,9 @@ printf 'POSTGRES_USER=%s\nPOSTGRES_DB=%s\nPOSTGRES_PASSWORD=%s\n' "\$DB_USER" "\
 docker network inspect cs361 >/dev/null 2>&1 || docker network create cs361
 if ! docker inspect cs361-db >/dev/null 2>&1; then
   docker run -d --name cs361-db --network cs361 --restart unless-stopped --env-file db.env \
-    -v /opt/cs361/pgdata:/var/lib/postgresql/data --memory 300m postgres:16-alpine
+    -v /opt/cs361/pgdata:/var/lib/postgresql/data --memory 300m \
+    --log-driver json-file --log-opt max-size=10m --log-opt max-file=3 \
+    postgres:16-alpine
 fi
 docker start cs361-db >/dev/null 2>&1 || true
 for i in \$(seq 1 30); do docker exec cs361-db pg_isready -U "\$DB_USER" -d "\$DB_NAME" -q && break; sleep 2; done
@@ -385,9 +521,34 @@ if [[ -n "\$OLD_PASS" && ( "\$OLD_USER" != "\$DB_USER" || "\$OLD_PASS" != "\$DB_
   docker exec -e PGPASSWORD="\$OLD_PASS" cs361-db psql -U "\$OLD_USER" -d "\$OLD_DB" \
     -c "ALTER USER \"\$DB_USER\" WITH PASSWORD '\$DB_PASS';" >/dev/null 2>&1 || true
 fi
-CORS_ORIGINS_VALUE='${CORS_ORIGINS:-}'
-[[ -n "\$CORS_ORIGINS_VALUE" ]] || CORS_ORIGINS_VALUE='$frontend_url'
-[[ -n "\$CORS_ORIGINS_VALUE" ]] || CORS_ORIGINS_VALUE=\$(get_param cors_origins)
+EFFECTIVE_SITE='${SITE_DOMAIN:-}'
+if [[ -z "\$EFFECTIVE_SITE" ]] && docker inspect cs361-caddy >/dev/null 2>&1; then
+  EFFECTIVE_SITE=\$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' cs361-caddy 2>/dev/null | sed -n 's/^SITE_DOMAIN=//p' | head -n1 || true)
+fi
+[[ -n "\$EFFECTIVE_SITE" ]] || EFFECTIVE_SITE='$site'
+if [[ -n '${CORS_ORIGINS:-}' ]]; then
+  CORS_ORIGINS_VALUE='${CORS_ORIGINS:-}'
+else
+  SSM_CORS=\$(get_param cors_origins 2>/dev/null || true)
+  CORS_ORIGINS_VALUE=\$(python3 - "\$EFFECTIVE_SITE" "\$SSM_CORS" <<'PY'
+import re, sys
+site, ssm_cors = sys.argv[1].strip(), sys.argv[2].strip()
+origins = []
+if site:
+    origins.append(f"https://{site}")
+origins.append("http://localhost:3000")
+for item in ssm_cors.split(","):
+    o = item.strip()
+    if not o:
+        continue
+    if re.match(r"^https?://(?!localhost[:/]|127\.0\.0\.1[:/])[^/]+:3000/?$", o):
+        continue
+    if o not in origins:
+        origins.append(o)
+print(",".join(origins))
+PY
+)
+fi
 cat > .env <<ENV
 DATABASE_URL=postgresql://\$DB_USER:\$DB_PASS@cs361-db:5432/\$DB_NAME
 STORAGE_BACKEND=s3
@@ -400,17 +561,57 @@ COGNITO_USER_POOL_ID=$POOL_ID
 COGNITO_APP_CLIENT_ID=$CLIENT_ID
 CORS_ORIGINS=\$CORS_ORIGINS_VALUE
 ENV
-mkdir -p /opt/cs361/local-auth
+if docker inspect cs361-backend >/dev/null 2>&1; then
+  PREV_ID=\$(docker inspect -f '{{.Image}}' cs361-backend 2>/dev/null || true)
+  if [[ -n "\$PREV_ID" ]]; then
+    docker tag "\$PREV_ID" cs361-backend:previous 2>/dev/null || true
+  fi
+fi
 docker build -q -t cs361-backend:$version backend
-docker rm -f cs361-backend 2>/dev/null || true
-docker run -d --name cs361-backend --network cs361 --restart unless-stopped --env-file .env \
-  -v /opt/cs361/local-auth:/app/storage \
-  -p 8000:8000 cs361-backend:$version
+mkdir -p /opt/cs361/local-auth
+BACKEND_UID=\$(docker run --rm --entrypoint id "cs361-backend:$version" -u 2>/dev/null || echo 0)
+if [[ "\$BACKEND_UID" =~ ^[0-9]+$ && "\$BACKEND_UID" != "0" ]]; then
+  chown -R "\$BACKEND_UID:\$BACKEND_UID" /opt/cs361/local-auth
+fi
+chmod 700 /opt/cs361/local-auth
+log_opts_for cs361-backend "cs361-backend:$version"
+start_backend() {
+  local img=\$1
+  docker rm -f cs361-backend 2>/dev/null || true
+  docker run -d --name cs361-backend --network cs361 --restart unless-stopped --env-file .env \
+    -v /opt/cs361/local-auth:/app/storage \
+    --memory '$BACKEND_MEMORY' "\${LOG_ARGS[@]}" \
+    -p 127.0.0.1:8000:8000 "\$img"
+}
+start_backend "cs361-backend:$version"
 for i in \$(seq 1 30); do
-  curl -fsS http://localhost:8000/api/v1/health && exit 0
+  if curl -fsS http://127.0.0.1:8000/api/v1/health; then
+    echo
+    rm -f /opt/cs361/app.tgz
+    for old_ref in \$(docker images --format '{{.Repository}}:{{.Tag}}' cs361-backend); do
+      case "\$old_ref" in
+        "cs361-backend:$version"|"cs361-backend:previous"|*":<none>") ;;
+        *) docker rmi "\$old_ref" >/dev/null 2>&1 || true ;;
+      esac
+    done
+    docker image prune -f >/dev/null 2>&1 || true
+    docker builder prune -f --filter "until=168h" >/dev/null 2>&1 || true
+    exit 0
+  fi
   sleep 2
 done
-docker logs --tail 50 cs361-backend
+docker logs --tail 50 cs361-backend >&2 || true
+if docker image inspect cs361-backend:previous >/dev/null 2>&1; then
+  echo "WARNING: cs361-backend:$version failed healthcheck; rolling back to cs361-backend:previous" >&2
+  start_backend cs361-backend:previous
+  for i in \$(seq 1 30); do
+    if curl -fsS http://127.0.0.1:8000/api/v1/health >/dev/null; then
+      echo "Rollback to cs361-backend:previous succeeded" >&2
+      break
+    fi
+    sleep 2
+  done
+fi
 exit 1
 EOF
 )" "deploy backend $version"
@@ -483,12 +684,41 @@ step_schedule() {
 
 step_status() {
   log "Health check"
-  local api front
-  api=$(output ApiBaseUrl)
-  [[ -n "$api" && "$api" != "None" ]] && curl -fsS --max-time 10 "$api/api/v1/health" && echo
-  front=$(output FrontendUrl)
-  if [[ -n "$front" && "$front" != "None" ]]; then
-    if curl -fsS --max-time 10 "$front/dashboard/public" >/dev/null; then echo "frontend OK: $front"; else echo "frontend not ready: $front"; fi
+  local site status_out check_site
+  site=$(resolve_site_domain || true)
+  status_out=$(run_remote "$(cat <<EOF
+set -euo pipefail
+echo -n "local backend: "
+curl -fsS --max-time 5 http://127.0.0.1:8000/api/v1/health && echo
+curl -fsS --max-time 5 http://127.0.0.1:3000/dashboard/public >/dev/null && echo "local frontend OK: http://127.0.0.1:3000/dashboard/public"
+if [[ "\$(docker inspect -f '{{.State.Running}}' cs361-caddy 2>/dev/null || echo false)" == "true" ]]; then
+  caddy_site=\$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' cs361-caddy 2>/dev/null | sed -n 's/^SITE_DOMAIN=//p' | head -n1 || true)
+  [[ -n "\$caddy_site" ]] || caddy_site='$site'
+  echo "CADDY_RUNNING=true"
+  echo "CADDY_SITE=\$caddy_site"
+  if [[ -n "\$caddy_site" ]]; then
+    echo -n "https backend: "
+    curl -fsS --max-time 10 "https://\$caddy_site/api/v1/health" && echo
+    curl -fsS --max-time 10 "https://\$caddy_site/dashboard/public" >/dev/null && echo "https frontend OK: https://\$caddy_site/dashboard/public"
+  fi
+else
+  echo "CADDY_RUNNING=false"
+  echo "INFO: cs361-caddy is not running yet; localhost health OK (run '$0 tls' to enable HTTPS)"
+fi
+EOF
+)" "health check")
+  printf '%s\n' "$status_out"
+  if grep -q '^CADDY_RUNNING=true$' <<<"$status_out"; then
+    check_site=$(sed -n 's/^CADDY_SITE=//p' <<<"$status_out" | head -n1 || true)
+    [[ -n "$check_site" ]] || check_site="$site"
+    if [[ -n "$check_site" ]]; then
+      curl -fsS --max-time 10 "https://$check_site/api/v1/health" >/dev/null
+      if curl -fsS --max-time 10 "https://$check_site/dashboard/public" >/dev/null; then
+        echo "HTTPS OK: https://$check_site"
+      else
+        die "HTTPS frontend not ready: https://$check_site"
+      fi
+    fi
   fi
 }
 

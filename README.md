@@ -7,13 +7,14 @@
 เกณฑ์ว่าข้อมูลแบบไหนนับเป็นของหลักสูตร และแผนพัฒนา V1–V7
 ดูที่ [ขอบเขตหลักสูตร CSTU](docs/decisions/cstu-program-scope.md)
 
-## เวอร์ชันปัจจุบัน: V5 – Automation
+## เวอร์ชันปัจจุบัน: V7 – Integrated System (รวม V5 Automation & V6 Performance/Cost)
 
-V5 ไม่เปลี่ยนฟีเจอร์ผู้ใช้จาก V4 แต่เปลี่ยน infrastructure และ deployment ให้สร้างซ้ำได้:
-CloudFormation แยกเป็น stack ย่อย, config อยู่ใน SSM Parameter Store, รหัสผ่านฐานข้อมูลอยู่ใน
-Secrets Manager, backup ทำงานตาม schedule และ CI ตรวจ template ด้วย `cfn-lint`/`cfn-guard`
-รายละเอียดอยู่ที่ [สถาปัตยกรรม V5](docs/architecture/v5-architecture.md) และ
-[คู่มือ deploy V5](docs/runbooks/v5-deploy.md)
+V7 บูรณาการระบบทั้งหมดตั้งแต่ V1–V6 พร้อมปรับปรุงความมั่นคงปลอดภัย, Observability และประสิทธิภาพบน AWS `t3.micro` (ไม่ต้องเพิ่มค่าใช้จ่ายรายเดือน):
+- **V5 Automation:** CloudFormation 3 stacks (`stack.yaml`, `cognito.yaml`, `backup.yaml`), SSM Parameter Store, Secrets Manager, daily backup + CloudWatch alarm, และ CI (`cfn-lint`, `cfn-guard`, `deploy.sh` พร้อม `:previous` rollback)
+- **V6 Performance & Cost:** แก้ N+1 query (`feedback.py`), เพิ่ม 20 DB indexes (`migrate_v6.py`), ปรับ SQLAlchemy pool, pagination (`X-Total-Count`) 7 routers, short-TTL cache สำหรับ public `/activities/`, และ `uvicorn --workers 2` — ผลทดสอบ Locust 80 users บน AWS `t3.micro`: **P95 530 → 450 ms, P99 1,100 → 620 ms (-43.6%), EC2 CPU 39% → 26% (-33%), 0 failures, +\$0/เดือน**
+- **V7 Security & Reliability:** ปิดพอร์ต `8000`/`3000` จาก `0.0.0.0/0` (ผ่าน Caddy HTTPS 443 เท่านั้น), เพิ่ม `CSP`/`X-Frame-Options`/`Permissions-Policy`, rate limit ที่ `/auth/login`, structured JSON logging + `X-Request-ID`, auth `AuditLog`, stale `ImportBatch` recovery, streaming PDF download, Frontend error/loading boundaries และ CloudWatch Log Group + Dashboard `cs361-overview`
+
+รายละเอียดอยู่ที่ [สถาปัตยกรรม V7](docs/architecture/v7-deploy-architecture.png), [Evidence Index](docs/evidence/evidence-index.md), [สถาปัตยกรรม V5](docs/architecture/v5-architecture.md) และ [คู่มือ deploy V5](docs/runbooks/v5-deploy.md)
 
 > Learner Lab ใช้ได้เฉพาะ `us-east-1`/`us-west-2` และสร้าง IAM role/OIDC ไม่ได้
 > V5 จึงใช้ `LabRole`/`LabInstanceProfile` และ frontend บน EC2/Docker + Caddy HTTPS (Amplify ถูกนำออก)
@@ -51,10 +52,10 @@ Secrets Manager, backup ทำงานตาม schedule และ CI ตรว
   และ `deploy.sh` สำหรับ plan/apply, backend, frontend fallback, seed, backup, restore และ teardown
 - `scripts/` smoke test และสคริปต์เตรียมข้อมูลทดสอบ
 
-เว็บที่ deploy ล่าสุด: **https://32.189.5.234.sslip.io** (V5 Learner Lab, ข้อมูลสมมติ)
-หน้าเว็บเป็น Next.js บน EC2 และ HTTPS ผ่าน Caddy; API และ PostgreSQL อยู่ใน Docker บนเครื่องเดียวกัน
+เว็บที่ deploy ล่าสุด: **https://32.189.5.234.sslip.io** (V7 Learner Lab `t3.micro`, ข้อมูลสมมติ)
+หน้าเว็บเป็น Next.js บน EC2 และ HTTPS ผ่าน Caddy (ปิดพอร์ต 8000/3000 จากอินเทอร์เน็ตแล้ว); API และ PostgreSQL อยู่ใน Private Docker network บนเครื่องเดียวกัน
 ไฟล์กับไฟล์สำรองอยู่บน S3 (Amplify ถูกนำออกจาก V5)
-ดูรายละเอียดที่ [สถาปัตยกรรมระบบ V4](docs/architecture/v4-architecture.md)
+ดูรายละเอียดที่ [สถาปัตยกรรมระบบ V7 (Diagram)](docs/architecture/v7-deploy-architecture.png) และ [Evidence Index](docs/evidence/evidence-index.md)
 
 ## สิทธิ์ตามบทบาท
 
@@ -151,8 +152,9 @@ cd frontend && npm run lint && npm run test:display && npm run build
 
 ## เอกสาร
 
-- [สถาปัตยกรรมระบบ V5](docs/architecture/v5-architecture.md) · [V4](docs/architecture/v4-architecture.md) · [V3](docs/architecture/v3-architecture.md) · [V2](docs/architecture/v2-architecture.md)
-- [คู่มือ deploy V5](docs/runbooks/v5-deploy.md) · [Baseline before–after](docs/evidence/v5-baseline.md) · [ผลทดสอบ V5](docs/evidence/v5-validation.md)
+- [สถาปัตยกรรมระบบ V7 (AWS Diagram)](docs/architecture/v7-deploy-architecture.png) · [V5](docs/architecture/v5-architecture.md) · [V4](docs/architecture/v4-architecture.md) · [V3](docs/architecture/v3-architecture.md) · [V2](docs/architecture/v2-architecture.md)
+- [Master Evidence Index (V1–V7)](docs/evidence/evidence-index.md) · [คู่มือ deploy V5](docs/runbooks/v5-deploy.md) · [Baseline before–after V5](docs/evidence/v5-baseline.md) · [ผลทดสอบ V5](docs/evidence/v5-validation.md)
+- [ADR V7 Well-Architected](docs/decisions/v7-well-architected-tradeoffs.md) · [ADR V6 Performance & Cost](docs/decisions/v6-performance-scaling.md) · [ADR V4 EC2/Postgres & Imports](docs/decisions/v4-ec2-postgres-and-imports.md)
 - [ขอบเขต Learner Lab](docs/decisions/v5-learner-lab-scope.md) · [ADR เครื่องมือ IaC](docs/decisions/v5-iac-tooling.md) · [ADR ช่องทาง deploy backend](docs/decisions/v5-backend-deploy.md)
 - [สิทธิ์ตามบทบาท](docs/decisions/v3-role-permissions.md)
 - [ขอบเขตหลักสูตร CSTU และแผนพัฒนา](docs/decisions/cstu-program-scope.md)

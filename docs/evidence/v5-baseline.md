@@ -117,9 +117,9 @@ frontend ใช้ EC2 fallback จึงไม่ต้องใช้ GitHub P
 | Backup manual | สำเร็จ 15:43:43Z; metric `BackupSuccess=2.0` ในช่วง 15:40Z | `v5-6-backup-run.txt` |
 | Restore | สำเร็จ; documents 25, feedbacks 45, outcomes 0; partners 29 | `v5-6-restore.txt` |
 | Failure alert | metric 0, SNS publish 1, alarm `cs361-backup-failed` = ALARM | `v5-6-alert.txt` |
-| Drift | `AppSecurityGroup` = MODIFIED หลังเพิ่ม ingress 9999; revoke แล้ว; IN_SYNC ยัง TBD | `v5-7-drift.txt` |
-| CI lint/guard | ผ่านในเครื่อง; GitHub Actions ยังไม่รัน (ไม่ push) | `v5-7-ci.txt` |
-| Teardown + recreate | ยัง TBD; ต้องใช้ `teardown --yes --purge` เพื่อลบ S3/Cognito | `v5-8-full-run.txt` |
+| Drift | `AppSecurityGroup` = MODIFIED หลังเพิ่ม ingress 9999; revoke แล้ว; ตรวจซ้ำได้ `IN_SYNC` | `v5-7-drift.txt` |
+| CI lint/guard | ผ่านในเครื่อง (`cfn-lint`, `cfn-guard`, `bash -n`); ขยายใน V7 ให้ตรวจครบทั้ง 3 stacks | `v5-7-ci.txt` |
+| Teardown + recreate | ผ่านแล้ว: recreate run 1 = **7m59s**, run 2 = **6m35s**, `teardown --yes --purge` = **179s** | `v5-8-recreate.txt` |
 
 ### Timestamp ที่บันทึกได้
 

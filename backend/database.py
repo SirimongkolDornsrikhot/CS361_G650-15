@@ -5,14 +5,24 @@ from config import settings
 
 DATABASE_URL = settings.DATABASE_URL
 
-engine_options = {}
-if DATABASE_URL.startswith("sqlite"):
-    engine_options["connect_args"] = {"check_same_thread": False}
-    if DATABASE_URL in {"sqlite://", "sqlite:///:memory:"}:
-        # Share one in-memory database across TestClient worker threads.
-        engine_options["poolclass"] = StaticPool
 
-engine = create_engine(DATABASE_URL, **engine_options)
+def build_engine_options(database_url: str, app_settings=settings) -> dict:
+    """Build SQLAlchemy engine kwargs appropriate for SQLite vs PostgreSQL."""
+    if database_url.startswith("sqlite"):
+        options: dict = {"connect_args": {"check_same_thread": False}}
+        if database_url in {"sqlite://", "sqlite:///:memory:"}:
+            # Share one in-memory database across TestClient worker threads.
+            options["poolclass"] = StaticPool
+        return options
+    return {
+        "pool_size": app_settings.DB_POOL_SIZE,
+        "max_overflow": app_settings.DB_MAX_OVERFLOW,
+        "pool_pre_ping": app_settings.DB_POOL_PRE_PING,
+        "pool_recycle": app_settings.DB_POOL_RECYCLE,
+    }
+
+
+engine = create_engine(DATABASE_URL, **build_engine_options(DATABASE_URL, settings))
 
 
 if DATABASE_URL.startswith("sqlite"):

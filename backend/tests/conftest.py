@@ -20,21 +20,33 @@ test_url = make_url(os.environ["DATABASE_URL"])
 if test_url.get_backend_name() != "sqlite" and not (test_url.database or "").endswith("_test"):
     raise RuntimeError("Destructive tests require a dedicated database ending in _test")
 
+from sqlalchemy import event  # noqa: E402
+from cache import clear_activities_cache  # noqa: E402
 from database import Base, SessionLocal, engine  # noqa: E402
 from main import app  # noqa: E402
+from rate_limit import reset_login_rate_limits  # noqa: E402
 
 
 @pytest.fixture(scope="function", autouse=True)
 def setup_database(tmp_path, monkeypatch):
+    clear_activities_cache()
     Base.metadata.create_all(bind=engine)
+    with SessionLocal() as db:
+        reset_login_rate_limits(db)
     monkeypatch.setattr("config.settings.LOCAL_STORAGE_DIR", str(tmp_path))
-    yield
-    Base.metadata.drop_all(bind=engine)
+    try:
+        yield
+    finally:
+        clear_activities_cache()
+        with SessionLocal() as db:
+            reset_login_rate_limits(db)
+        Base.metadata.drop_all(bind=engine)
 
 
 @pytest.fixture()
 def db_session():
     db = SessionLocal()
+    event.listen(db, "after_commit", lambda _session: clear_activities_cache())
     try:
         yield db
     finally:

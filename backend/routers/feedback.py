@@ -1,9 +1,9 @@
 from datetime import date
 from typing import List, Optional
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 import audit
 import auth
@@ -25,7 +25,10 @@ ROLE_RESPONDENT = {"student": "student", "coordinator": "coordinator", "staff": 
 def _feedback_query(db: Session, source_id=None, respondent_type_id=None, partner_id=None,
                     activity_id=None, document_id=None, exchange_id=None, status=None,
                     date_from=None, date_to=None):
-    query = db.query(models.Feedback)
+    query = db.query(models.Feedback).options(
+        joinedload(models.Feedback.feedback_source),
+        joinedload(models.Feedback.respondent_type),
+    )
     if source_id is not None:
         query = query.filter(models.Feedback.feedback_source_id == source_id)
     if respondent_type_id is not None:
@@ -141,6 +144,9 @@ def list_feedback(
     status: Optional[schemas.FeedbackStatus] = None,
     date_from: Optional[date] = None,
     date_to: Optional[date] = None,
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     user: Optional[models.User] = Depends(auth.optional_user),
 ):
@@ -157,9 +163,15 @@ def list_feedback(
         query = query.filter(coordinator_feedback_scope(user))
     elif user is None or user.role not in MANAGER_ROLES:
         # Public callers cannot use filters to infer anything about hidden submissions.
+        query = query.filter(models.Feedback.is_published.is_(True))
+        if response is not None:
+            response.headers["X-Total-Count"] = str(query.order_by(None).count())
+        rows = query.offset(offset).limit(limit).all()
         return [schemas.FeedbackResponse.model_validate(row).model_dump(by_alias=True)
-                for row in query.filter(models.Feedback.is_published.is_(True)).all()]
-    rows = query.all()
+                for row in rows]
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    rows = query.offset(offset).limit(limit).all()
     link = models.feedback_improvements
     improvement_counts = dict(db.query(link.c.feedback_id, func.count(link.c.improvement_id))
                               .filter(link.c.feedback_id.in_([row.id for row in rows]))
@@ -178,22 +190,33 @@ def list_feedback(
 
 @router.get("/mine", response_model=List[schemas.FeedbackMineResponse])
 def list_my_feedback(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     user: models.User = Depends(auth.require_role(*SUBMITTER_ROLES)),
 ):
     query = db.query(models.Feedback)
     if user.role in ("student", "coordinator"):
         query = query.filter(models.Feedback.submitted_by_user_id == user.id)
-    return query.order_by(models.Feedback.date.desc(), models.Feedback.id.desc()).all()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    return query.order_by(models.Feedback.date.desc(), models.Feedback.id.desc()).offset(offset).limit(limit).all()
 
 
 @router.get("/manage", response_model=List[schemas.FeedbackManagerResponse])
 def list_feedback_for_managers(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     _user: models.User = Depends(auth.require_role(*MANAGER_ROLES)),
 ):
     """Compatibility alias for the feedback inbox; filtered inbox uses GET /."""
-    return _feedback_query(db).all()
+    query = _feedback_query(db)
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    return query.offset(offset).limit(limit).all()
 
 
 @router.get("/{feedback_id}", response_model=schemas.FeedbackResponse)

@@ -23,7 +23,7 @@ def test_admin_toggles_is_active_and_it_is_audited(client, db_session, cognito):
     assert response.status_code == 200, response.text
     assert response.json()["isActive"] is False
     assert_error(client.get("/api/v1/auth/me", headers=bearer(student_token)), 403, "Account is disabled")
-    assert db_session.query(models.AuditLog).filter_by(entity="users", entity_id=student_id).count() == 1
+    assert db_session.query(models.AuditLog).filter_by(entity="users", entity_id=student_id, action="update").count() == 1
 
     assert client.patch(f"/api/v1/users/{student_id}", headers=admin, json={"isActive": True}).json()["isActive"]
 

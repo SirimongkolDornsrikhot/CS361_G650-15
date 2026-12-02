@@ -16,6 +16,7 @@ import hmac
 import os
 import secrets
 import time
+from typing import Iterator
 import uuid
 from urllib.parse import quote
 
@@ -23,6 +24,7 @@ import config
 
 # How long a presigned download link stays valid.
 PRESIGNED_TTL_SECONDS = 300
+STREAM_CHUNK_SIZE = 65536
 _random_signing_key = secrets.token_bytes(32)
 
 
@@ -77,6 +79,26 @@ def _local_get(key: str) -> bytes:
         raise StorageError(f"File not found in local storage: {key}")
 
 
+def _local_stream(key: str, chunk_size: int = STREAM_CHUNK_SIZE) -> Iterator[bytes]:
+    path = _local_path(key)
+    try:
+        f = open(path, "rb")
+    except FileNotFoundError:
+        raise StorageError(f"File not found in local storage: {key}")
+
+    def _iter() -> Iterator[bytes]:
+        try:
+            while True:
+                chunk = f.read(chunk_size)
+                if not chunk:
+                    break
+                yield chunk
+        finally:
+            f.close()
+
+    return _iter()
+
+
 def _local_delete(key: str):
     try:
         os.remove(_local_path(key))
@@ -123,6 +145,30 @@ def _s3_get(key: str) -> bytes:
         if code in ("NoSuchKey", "404"):
             raise StorageError(f"S3 object not found: {key}")
         raise
+
+
+def _s3_stream(key: str, chunk_size: int = STREAM_CHUNK_SIZE) -> Iterator[bytes]:
+    from botocore.exceptions import ClientError
+
+    try:
+        resp = _s3_client().get_object(Bucket=_s3_bucket(), Key=key)
+    except ClientError as e:
+        code = e.response.get("Error", {}).get("Code", "")
+        if code in ("NoSuchKey", "404"):
+            raise StorageError(f"S3 object not found: {key}")
+        raise
+
+    body = resp["Body"]
+
+    def _iter() -> Iterator[bytes]:
+        try:
+            for chunk in body.iter_chunks(chunk_size=chunk_size):
+                if chunk:
+                    yield chunk
+        finally:
+            body.close()
+
+    return _iter()
 
 
 def _s3_delete(key: str):
@@ -173,6 +219,13 @@ def get_file(key: str) -> bytes:
     if _get_backend_name() == "s3":
         return _s3_get(key)
     return _local_get(key)
+
+
+def stream_file(key: str, chunk_size: int = STREAM_CHUNK_SIZE) -> Iterator[bytes]:
+    """Stream bytes stored under `key` in chunks. Raises StorageError before yielding if missing."""
+    if _get_backend_name() == "s3":
+        return _s3_stream(key, chunk_size=chunk_size)
+    return _local_stream(key, chunk_size=chunk_size)
 
 
 def delete_file(key: str):

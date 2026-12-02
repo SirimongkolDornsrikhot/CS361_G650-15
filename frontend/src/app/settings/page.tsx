@@ -31,7 +31,11 @@ function changePasswordMessage(error: unknown): string {
   if (error instanceof ApiError) {
     if (error.status === 400) return "รหัสผ่านเดิมไม่ถูกต้อง";
     if (error.status === 422) return `รหัสผ่านใหม่ต้องมี${POLICY_HINT}`;
-    if (error.status === 429) return "ลองหลายครั้งเกินไป กรุณารอสักครู่แล้วลองอีกครั้ง";
+    if (error.status === 429) {
+      return error.retryAfterSeconds
+        ? `ลองหลายครั้งเกินไป กรุณารอ ${error.retryAfterSeconds} วินาทีแล้วลองอีกครั้ง`
+        : "ลองหลายครั้งเกินไป กรุณารอสักครู่แล้วลองอีกครั้ง";
+    }
   }
   return apiErrorMessage(error);
 }

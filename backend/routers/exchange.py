@@ -1,4 +1,4 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy.orm import Session
 from typing import List, Optional
 
@@ -21,15 +21,26 @@ def _visible_query(db: Session, user: models.User):
 
 
 @router.get("/", response_model=List[schemas.ExchangeStudentResponse])
-def list_exchange_students(db: Session = Depends(database.get_db)):
+def list_exchange_students(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
+    db: Session = Depends(database.get_db),
+):
     """Public endpoint: only published exchange records are visible."""
-    return db.query(models.ExchangeStudent).filter(
+    query = db.query(models.ExchangeStudent).filter(
         models.ExchangeStudent.is_published.is_(True)
-    ).order_by(models.ExchangeStudent.id).all()
+    )
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    return query.order_by(models.ExchangeStudent.id).offset(offset).limit(limit).all()
 
 
 @router.get("/mine", response_model=List[schemas.ExchangeStudentManageResponse])
 def list_my_exchange_students(
+    limit: int = Query(100, ge=1, le=500),
+    offset: int = Query(0, ge=0),
+    response: Response = None,
     db: Session = Depends(database.get_db),
     user: models.User = Depends(auth.require_role("student", "coordinator", "staff", "admin")),
 ):
@@ -39,7 +50,9 @@ def list_my_exchange_students(
         query = query.filter(models.ExchangeStudent.user_id == user.id)
     elif user.role == "coordinator":
         query = query.filter(models.ExchangeStudent.owner_user_id == user.id)
-    return query.order_by(models.ExchangeStudent.id).all()
+    if response is not None:
+        response.headers["X-Total-Count"] = str(query.order_by(None).count())
+    return query.order_by(models.ExchangeStudent.id).offset(offset).limit(limit).all()
 
 
 @router.get("/mine/{student_id}", response_model=schemas.ExchangeStudentManageResponse)

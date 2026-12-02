@@ -105,7 +105,7 @@ def test_create_and_update_document_kind_and_file_availability(client, db_sessio
 def test_create_rejects_invalid_fields(client, db_session, cognito, body):
     response = client.post("/api/v1/documents/", json=body, headers=bearer(token_for(client, "staff")))
     assert response.status_code == 422
-    assert db_session.query(models.AuditLog).count() == 0
+    assert db_session.query(models.AuditLog).filter_by(entity="documents").count() == 0
 
 
 def test_coordinator_edits_only_own_drafts(client, db_session, cognito):

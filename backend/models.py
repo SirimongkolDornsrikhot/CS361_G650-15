@@ -8,6 +8,7 @@ from sqlalchemy import (
     false,
     true,
     ForeignKey,
+    Index,
     Integer,
     JSON,
     LargeBinary,
@@ -87,7 +88,7 @@ class Partner(Base):
     name = Column(String, index=True, nullable=False)
     description = Column(Text, nullable=True)
     logo_url = Column(Text, nullable=True)
-    is_published = Column(Boolean, default=False, server_default=false(), nullable=False)
+    is_published = Column(Boolean, default=False, server_default=false(), nullable=False, index=True)
 
     # --- real-world stakeholder metadata (all nullable -> backwards compatible) ---
     # Allowed values: university | government | private_company | network | vocational | healthcare | international_organization | alumni | expert | coordinator
@@ -105,7 +106,7 @@ class Partner(Base):
     # --- [V3-2] Fields เพิ่มเติมสำหรับ Stakeholder/Coordinator & RBAC & Soft Delete ---
     owner_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     organization_id = Column(Integer, ForeignKey("partners.id", ondelete="SET NULL"), nullable=True, index=True)
-    is_deleted = Column(Boolean, default=False, server_default=false(), nullable=False)
+    is_deleted = Column(Boolean, default=False, server_default=false(), nullable=False, index=True)
     deleted_at = Column(DateTime(timezone=True), nullable=True)
 
     # Relationships
@@ -151,12 +152,12 @@ class Document(Base):
     uploaded_at = Column(DateTime, nullable=True)
     mime_type = Column(String, nullable=True)
     size_bytes = Column(Integer)
-    is_published = Column(Boolean, default=False, server_default=false(), nullable=False)
+    is_published = Column(Boolean, default=False, server_default=false(), nullable=False, index=True)
     # --- agreement lifecycle metadata (all nullable -> backwards compatible) ---
     doc_type = Column(String, nullable=True)        # mou | moa | template | announcement
     document_kind = Column(String, nullable=True)   # agreement | template | procedure | announcement | other
     file_availability = Column(String, nullable=True)  # available | metadata_only | unavailable
-    partner_id = Column(Integer, ForeignKey("partners.id", ondelete="SET NULL"), nullable=True)
+    partner_id = Column(Integer, ForeignKey("partners.id", ondelete="SET NULL"), nullable=True, index=True)
     effective_date = Column(Date, nullable=True)
     expiry_date = Column(Date, nullable=True)
     # --- agreement detail fields: all nullable -> backwards compatible ---
@@ -166,15 +167,15 @@ class Document(Base):
     signer_partner = Column(String, nullable=True)  # "ผู้ลงนาม (หน่วยงาน)"
     scope_level = Column(String, nullable=True)     # program | faculty | university (NULL = not yet classified)
     # --- [V3-3] CSTU relevance review, ownership and soft delete ---
-    cstu_status = Column(String, default="review", server_default="review", nullable=False)  # keep | review | out_of_scope
+    cstu_status = Column(String, default="review", server_default="review", nullable=False, index=True)  # keep | review | out_of_scope
     cstu_evidence = Column(Text, nullable=True)     # evidence / source for the relevance decision
     owner_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
-    is_deleted = Column(Boolean, default=False, server_default=false(), nullable=False)
+    is_deleted = Column(Boolean, default=False, server_default=false(), nullable=False, index=True)
     # --- [V4-7] renewal chain: this agreement renews an earlier one; the decision sits on the earlier one ---
     renews_document_id = Column(Integer, ForeignKey("documents.id", ondelete="SET NULL"), nullable=True, index=True)
     renewal_decision = Column(String, nullable=True)  # renew | revise | terminate (NULL = not decided yet)
     renewal_reason = Column(Text, nullable=True)
-    renewal_decided_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    renewal_decided_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     renewal_decided_at = Column(DateTime, nullable=True)
 
     partner = relationship("Partner", back_populates="documents")
@@ -219,8 +220,8 @@ class Activity(Base):
     name = Column(String, index=True, nullable=False)
     date = Column(Date, index=True, nullable=True)
     description = Column(Text, nullable=True)
-    is_published = Column(Boolean, default=False, server_default=false(), nullable=False)
-    partner_id = Column(Integer, ForeignKey("partners.id", ondelete="SET NULL"), nullable=True)
+    is_published = Column(Boolean, default=False, server_default=false(), nullable=False, index=True)
+    partner_id = Column(Integer, ForeignKey("partners.id", ondelete="SET NULL"), nullable=True, index=True)
     # --- activity classification (nullable -> backwards compatible) ---
     activity_type = Column(String, nullable=True)   # official_event | collaboration_meeting | exchange | seminar | ... (see field contract)
     date_kind = Column(String, nullable=True)       # event | announcement | deadline | application_open | application_close | period_start | period_end
@@ -234,9 +235,9 @@ class Activity(Base):
     is_open = Column(Boolean, nullable=True)        # open for registration
     scope_level = Column(String, nullable=True)     # program | faculty | university (NULL = not yet classified)
     # MoU/MoA backing this activity -> documents.id
-    mou_document_id = Column(Integer, ForeignKey("documents.id", ondelete="SET NULL"), nullable=True)
+    mou_document_id = Column(Integer, ForeignKey("documents.id", ondelete="SET NULL"), nullable=True, index=True)
     owner_user_id = Column(Integer, nullable=True, index=True)
-    is_deleted = Column(Boolean, default=False, server_default=false(), nullable=False)
+    is_deleted = Column(Boolean, default=False, server_default=false(), nullable=False, index=True)
 
     partner = relationship("Partner", back_populates="activities")
     mou_document = relationship(
@@ -276,7 +277,7 @@ class Feedback(Base):
     # pending | reviewed (รอตรวจสอบ | ตรวจสอบแล้ว); publication is is_published.
     status = Column(String, default="pending", server_default="pending", nullable=False)
     comment = Column(String, nullable=True)         # free-text comment
-    is_published = Column(Boolean, default=False, nullable=False)
+    is_published = Column(Boolean, default=False, nullable=False, index=True)
     # --- V4 context: at least one is set (see ck_feedbacks_context) ---
     partner_id = Column(Integer, ForeignKey("partners.id", ondelete="SET NULL"), nullable=True, index=True)
     activity_id = Column(Integer, ForeignKey("activities.id", ondelete="SET NULL"), nullable=True, index=True)
@@ -294,7 +295,7 @@ class Feedback(Base):
     # V3-7: staff/coordinator reply. Kept off the public response.
     reply = Column(String, nullable=True)
     replied_at = Column(DateTime(timezone=True), nullable=True)
-    replied_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    replied_by_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
 
     partner = relationship("Partner")
     activity = relationship("Activity")
@@ -331,8 +332,8 @@ class Outcome(Base):
     owner_user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     import_batch_id = Column(Integer, ForeignKey("import_batches.id", ondelete="SET NULL"), nullable=True, index=True)
     external_id = Column(String, nullable=True)
-    is_published = Column(Boolean, default=False, server_default=false(), nullable=False)
-    is_deleted = Column(Boolean, default=False, server_default=false(), nullable=False)
+    is_published = Column(Boolean, default=False, server_default=false(), nullable=False, index=True)
+    is_deleted = Column(Boolean, default=False, server_default=false(), nullable=False, index=True)
     created_at = Column(DateTime(timezone=True), nullable=True)
 
     outcome_type = relationship("OutcomeType")
@@ -467,7 +468,7 @@ class ImportBatch(Base):
 
     id = Column(Integer, primary_key=True, index=True)
     kind = Column(String, nullable=False)           # feedback | outcome
-    feedback_source_id = Column(Integer, ForeignKey("feedback_sources.id"), nullable=False)
+    feedback_source_id = Column(Integer, ForeignKey("feedback_sources.id"), nullable=False, index=True)
     file_name = Column(String, nullable=False)
     storage_key = Column(String, nullable=True)     # uploaded file in S3/local storage
     status = Column(String, default="previewed", server_default="previewed", nullable=False)
@@ -505,9 +506,9 @@ class ExchangeStudent(Base):
     end_date = Column(Date, nullable=True)          # period end
     program = Column(String, nullable=True)         # e.g. แลกเปลี่ยนนักศึกษา | ฝึกงาน (free text)
     status = Column(String, nullable=True)          # Thai status label, e.g. "เสร็จสิ้น"
-    is_published = Column(Boolean, default=False, nullable=False)
-    partner_id = Column(Integer, ForeignKey("partners.id", ondelete="SET NULL"), nullable=True)
-    activity_id = Column(Integer, ForeignKey("activities.id", ondelete="SET NULL"), nullable=True)
+    is_published = Column(Boolean, default=False, nullable=False, index=True)
+    partner_id = Column(Integer, ForeignKey("partners.id", ondelete="SET NULL"), nullable=True, index=True)
+    activity_id = Column(Integer, ForeignKey("activities.id", ondelete="SET NULL"), nullable=True, index=True)
     user_id = Column(Integer, ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True)
     owner_user_id = Column(Integer, nullable=True, index=True)
 
@@ -525,7 +526,7 @@ class DocumentScopeItem(Base):
         CheckConstraint("position >= 0", name="ck_document_scope_position_nonnegative"),
     )
 
-    document_id = Column(Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=True)
+    document_id = Column(Integer, ForeignKey("documents.id", ondelete="CASCADE"), nullable=True, index=True)
     position = Column(Integer, nullable=True)  # display order
     text = Column(Text, nullable=False)
 
@@ -641,3 +642,19 @@ class AuditLog(Base):
     created_at = Column(DateTime(timezone=True), nullable=False, index=True)
 
     user = relationship("User")
+
+
+class LoginAttempt(Base):
+    """Login attempt records for proxy-aware rate limiting across workers."""
+
+    __tablename__ = "login_attempts"
+    __table_args__ = (
+        Index("ix_login_attempts_ip_created_at", "client_ip", "created_at"),
+        Index("ix_login_attempts_ip_email_created_at", "client_ip", "email", "created_at"),
+    )
+
+    id = Column(Integer, primary_key=True, index=True)
+    client_ip = Column(String(64), nullable=False)
+    email = Column(String(254), nullable=False)
+    success = Column(Boolean, nullable=False)
+    created_at = Column(DateTime(timezone=True), nullable=False, index=True)

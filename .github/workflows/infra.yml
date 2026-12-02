@@ -34,7 +34,8 @@ env:
   AWS_REGION: ${{ vars.AWS_REGION || 'us-west-2' }}
   AWS_DEFAULT_REGION: ${{ vars.AWS_REGION || 'us-west-2' }}
   STACK_NAME: ${{ vars.STACK_NAME || 'cs361' }}
-  TEMPLATE: infra/new-account/stack.yaml
+  COGNITO_STACK_NAME: ${{ vars.COGNITO_STACK_NAME || format('{0}-cognito', vars.STACK_NAME || 'cs361') }}
+  BACKUP_STACK_NAME: ${{ vars.BACKUP_STACK_NAME || format('{0}-backup', vars.STACK_NAME || 'cs361') }}
 
 jobs:
   lint:
@@ -110,81 +111,152 @@ jobs:
       - name: Confirm the runner's AWS identity
         run: aws sts get-caller-identity --output table
 
-      - name: Create the change set
+      - name: Create and describe change sets for all stacks
         run: |
           set -euo pipefail
           mkdir -p artifacts
+          : > artifacts/created-change-sets.txt
+          : > artifacts/planned-create-stacks.txt
+          : > artifacts/plan-results.tsv
 
-          change_set_name="${STACK_NAME}-plan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
-          echo "CHANGE_SET_NAME=$change_set_name" >> "$GITHUB_ENV"
+          stacks=(
+            "${STACK_NAME}|infra/new-account/stack.yaml|base"
+            "${COGNITO_STACK_NAME}|infra/new-account/cognito.yaml|cognito"
+            "${BACKUP_STACK_NAME}|infra/new-account/backup.yaml|backup"
+          )
 
-          if aws cloudformation describe-stacks --stack-name "$STACK_NAME" >/dev/null 2>&1; then
-            change_set_type=UPDATE
-          else
-            change_set_type=CREATE
-          fi
-          echo "Creating $change_set_type change set: $change_set_name"
+          plan_failed=0
 
-          # UPDATE change sets keep the stack's deployed parameter values when
-          # --parameters is omitted. A CREATE change set (stack not deployed
-          # yet) uses the template defaults instead; pass the lab overrides to
-          # deploy.sh for the real first deployment.
-          set +e
-          create_output=$(aws cloudformation create-change-set \
-            --stack-name "$STACK_NAME" \
-            --change-set-name "$change_set_name" \
-            --change-set-type "$change_set_type" \
-            --template-body "file://$TEMPLATE" \
-            --capabilities CAPABILITY_IAM 2>&1)
-          create_status=$?
-          set -e
-          printf '%s\n' "$create_output" | tee artifacts/create-change-set.log
+          for entry in "${stacks[@]}"; do
+            IFS='|' read -r stack template kind <<<"$entry"
+            stack_dir="artifacts/$stack"
+            mkdir -p "$stack_dir"
+            cs_name="${stack}-plan-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
 
-          if [ "$create_status" -ne 0 ]; then
-            if grep -Eqi "didn't contain changes|did not contain changes|no updates are to be performed" <<<"$create_output"; then
-              echo "NO_CHANGES=true" >> "$GITHUB_ENV"
-              echo "Stack $STACK_NAME is already up to date (no changes)." | tee artifacts/change-set.txt
-              exit 0
+            if aws cloudformation describe-stacks --stack-name "$stack" >/dev/null 2>&1; then
+              cs_type=UPDATE
+            else
+              cs_type=CREATE
             fi
-            exit "$create_status"
-          fi
+            echo "==> [$stack] Planning $cs_type from $template ($cs_name)"
 
-          aws cloudformation wait change-set-create-complete \
-            --stack-name "$STACK_NAME" \
-            --change-set-name "$change_set_name"
-
-      - name: Describe the change set
-        if: always()
-        run: |
-          set -euo pipefail
-          mkdir -p artifacts
-          if [ "${NO_CHANGES:-false}" = true ]; then
-            echo "Stack $STACK_NAME is already up to date (no changes)." | tee artifacts/change-set.txt
-            exit 0
-          fi
-          if [ -z "${CHANGE_SET_NAME:-}" ]; then
-            echo "No change set was created before the job stopped." | tee artifacts/change-set.txt
-            exit 0
-          fi
-          if aws cloudformation describe-change-set \
-              --stack-name "$STACK_NAME" \
-              --change-set-name "$CHANGE_SET_NAME" \
-              > artifacts/change-set.json 2> artifacts/change-set.err; then
-            aws cloudformation describe-change-set \
-              --stack-name "$STACK_NAME" \
-              --change-set-name "$CHANGE_SET_NAME" \
-              --query 'Changes[].ResourceChange.[Action,ResourceType,LogicalResourceId,Replacement]' \
-              --output table | tee artifacts/change-set.txt
-            status="$(python3 -c 'import json; print(json.load(open("artifacts/change-set.json"))["Status"])')"
-            echo "Change set status: $status" | tee -a artifacts/change-set.txt
-            if [ "$status" != "CREATE_COMPLETE" ]; then
-              echo "Change set did not reach CREATE_COMPLETE." >&2
-              exit 1
+            extra_args=(--capabilities CAPABILITY_IAM)
+            if [ "$cs_type" = CREATE ] && [ "$kind" = backup ]; then
+              if ! aws cloudformation describe-stacks --stack-name "$STACK_NAME" >/dev/null 2>&1; then
+                msg="SKIP: base stack $STACK_NAME not deployed; backup.yaml CREATE requires InstanceId, BucketName, and SchedulerRoleArn"
+                echo "$msg" | tee "$stack_dir/change-set.txt"
+                printf '%s\t%s\t%s\t%s\t%s\n' "$stack" "$template" "$cs_type" "SKIPPED" "$msg" >> artifacts/plan-results.tsv
+                continue
+              fi
+              base_outputs="$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" --query 'Stacks[0].Outputs' --output json)"
+              IFS=$'\t' read -r instance_id bucket_name scheduler_role < <(
+                python3 -c '
+          import json, sys
+          raw = sys.stdin.read().strip()
+          outs = {o["OutputKey"]: o.get("OutputValue", "") for o in ((json.loads(raw) if raw else None) or [])}
+          print(outs.get("InstanceId", ""), outs.get("BucketName", ""), outs.get("SchedulerRoleArn", ""), sep="\t")
+          ' <<<"$base_outputs"
+              )
+              if [ -z "${instance_id:-}" ] || [ -z "${bucket_name:-}" ] || [ -z "${scheduler_role:-}" ]; then
+                msg="SKIP: missing InstanceId, BucketName, or SchedulerRoleArn output on $STACK_NAME"
+                echo "$msg" | tee "$stack_dir/change-set.txt"
+                printf '%s\t%s\t%s\t%s\t%s\n' "$stack" "$template" "$cs_type" "SKIPPED" "$msg" >> artifacts/plan-results.tsv
+                continue
+              fi
+              extra_args+=(--parameters
+                "ParameterKey=InstanceId,ParameterValue=$instance_id"
+                "ParameterKey=BucketName,ParameterValue=$bucket_name"
+                "ParameterKey=SchedulerRoleArn,ParameterValue=$scheduler_role"
+              )
             fi
-          else
-            echo "No change set found (see change-set.err)." | tee artifacts/change-set.txt
-            cat artifacts/change-set.err
+
+            if [ "$cs_type" = CREATE ]; then
+              printf '%s\n' "$stack" >> artifacts/planned-create-stacks.txt
+            fi
+
+            # UPDATE change sets keep deployed parameter values when --parameters
+            # is omitted and apply template defaults for newly added parameters.
+            set +e
+            create_output=$(aws cloudformation create-change-set \
+              --stack-name "$stack" \
+              --change-set-name "$cs_name" \
+              --change-set-type "$cs_type" \
+              --template-body "file://$template" \
+              "${extra_args[@]}" 2>&1)
+            create_status=$?
+            set -e
+            printf '%s\n' "$create_output" | tee "$stack_dir/create-change-set.log"
+
+            if [ "$create_status" -ne 0 ]; then
+              if grep -Eqi "didn't contain changes|did not contain changes|no updates are to be performed" <<<"$create_output"; then
+                echo "Stack $stack is already up to date (no changes)." | tee "$stack_dir/change-set.txt"
+                printf '%s\t%s\t%s\t%s\t%s\n' "$stack" "$template" "$cs_type" "NO_CHANGES" "Already up to date" >> artifacts/plan-results.tsv
+                continue
+              fi
+              printf '%s\t%s\t%s\t%s\t%s\n' "$stack" "$template" "$cs_type" "FAILED" "create-change-set exited $create_status" >> artifacts/plan-results.tsv
+              plan_failed=1
+              continue
+            fi
+
+            printf '%s\t%s\n' "$stack" "$cs_name" >> artifacts/created-change-sets.txt
+
+            set +e
+            aws cloudformation wait change-set-create-complete \
+              --stack-name "$stack" \
+              --change-set-name "$cs_name" \
+              >"$stack_dir/wait.log" 2>&1
+            set -e
+
+            if aws cloudformation describe-change-set \
+                --stack-name "$stack" \
+                --change-set-name "$cs_name" \
+                >"$stack_dir/change-set.json" 2>"$stack_dir/change-set.err"; then
+              IFS=$'\t' read -r cs_status change_count cs_reason < <(
+                python3 -c '
+          import json, sys
+          data = json.load(open(sys.argv[1]))
+          status = (data.get("Status") or "UNKNOWN").replace("\t", " ").replace("\n", " ").replace("\r", " ")
+          change_count = len(data.get("Changes") or [])
+          reason = (data.get("StatusReason") or "").replace("\t", " ").replace("\n", " ").replace("\r", " ")
+          print(status, change_count, reason, sep="\t")
+          ' "$stack_dir/change-set.json"
+              )
+              if [ "$cs_status" = "CREATE_COMPLETE" ]; then
+                aws cloudformation describe-change-set \
+                  --stack-name "$stack" \
+                  --change-set-name "$cs_name" \
+                  --query 'Changes[].ResourceChange.[Action,ResourceType,LogicalResourceId,Replacement]' \
+                  --output table | tee "$stack_dir/change-set.txt"
+                echo "Change set status: $cs_status ($change_count change(s))" | tee -a "$stack_dir/change-set.txt"
+                printf '%s\t%s\t%s\t%s\t%s\n' "$stack" "$template" "$cs_type" "CREATE_COMPLETE" "$change_count change(s)" >> artifacts/plan-results.tsv
+              elif [ "$cs_status" = "FAILED" ] && grep -Eqi "didn't contain changes|did not contain changes|no updates are to be performed" <<<"$cs_reason"; then
+                echo "Stack $stack is already up to date (no changes)." | tee "$stack_dir/change-set.txt"
+                printf '%s\t%s\t%s\t%s\t%s\n' "$stack" "$template" "$cs_type" "NO_CHANGES" "Already up to date" >> artifacts/plan-results.tsv
+              else
+                echo "Change set status: $cs_status ($cs_reason)" | tee "$stack_dir/change-set.txt" >&2
+                printf '%s\t%s\t%s\t%s\t%s\n' "$stack" "$template" "$cs_type" "$cs_status" "$cs_reason" >> artifacts/plan-results.tsv
+                plan_failed=1
+              fi
+            else
+              cat "$stack_dir/change-set.err" | tee "$stack_dir/change-set.txt" >&2
+              printf '%s\t%s\t%s\t%s\t%s\n' "$stack" "$template" "$cs_type" "DESCRIBE_FAILED" "Failed to describe change set" >> artifacts/plan-results.tsv
+              plan_failed=1
+            fi
+          done
+
+          if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            {
+              echo "### CloudFormation Change Set Plan"
+              echo ""
+              echo "| Stack | Template | Type | Status | Details |"
+              echo "|---|---|---|---|---|"
+              while IFS=$'\t' read -r s t c st d; do
+                echo "| \`$s\` | \`$t\` | $c | **$st** | $d |"
+              done < artifacts/plan-results.tsv
+            } >> "$GITHUB_STEP_SUMMARY"
           fi
+
+          exit "$plan_failed"
 
       - name: Upload the change set report
         if: always()
@@ -195,17 +267,45 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
-      - name: Delete the change set
+      - name: Delete the change sets
         if: always()
         run: |
           set -euo pipefail
-          if [ "${NO_CHANGES:-false}" = true ] || [ -z "${CHANGE_SET_NAME:-}" ]; then
-            echo "No change set to delete."
-            exit 0
+          checked_stacks=""
+          cleanup_review_stub() {
+            local s="$1"
+            case " $checked_stacks " in
+              *" $s "*) return 0 ;;
+            esac
+            checked_stacks="$checked_stacks $s"
+            local stack_status
+            stack_status="$(aws cloudformation describe-stacks --stack-name "$s" \
+              --query 'Stacks[0].StackStatus' --output text 2>/dev/null || true)"
+            if [ "$stack_status" = "REVIEW_IN_PROGRESS" ]; then
+              echo "Deleting REVIEW_IN_PROGRESS stub stack $s"
+              aws cloudformation delete-stack --stack-name "$s" || true
+            fi
+          }
+
+          if [ -s artifacts/created-change-sets.txt ]; then
+            while IFS=$'\t' read -r stack cs_name; do
+              [ -n "${stack:-}" ] && [ -n "${cs_name:-}" ] || continue
+              echo "Deleting change set $cs_name on $stack"
+              aws cloudformation delete-change-set \
+                --stack-name "$stack" \
+                --change-set-name "$cs_name" || true
+              cleanup_review_stub "$stack"
+            done < artifacts/created-change-sets.txt
+          else
+            echo "No change sets to delete."
           fi
-          aws cloudformation delete-change-set \
-            --stack-name "$STACK_NAME" \
-            --change-set-name "$CHANGE_SET_NAME" || true
+
+          if [ -s artifacts/planned-create-stacks.txt ]; then
+            while IFS= read -r stack; do
+              [ -n "${stack:-}" ] || continue
+              cleanup_review_stub "$stack"
+            done < artifacts/planned-create-stacks.txt
+          fi
 
   drift:
     name: Detect stack drift
@@ -222,56 +322,119 @@ jobs:
       - name: Confirm the runner's AWS identity
         run: aws sts get-caller-identity --output table
 
-      - name: Detect drift on the base stack
+      - name: Detect drift across all stacks
         run: |
           set -euo pipefail
           mkdir -p artifacts
-          drift_id="$(aws cloudformation detect-stack-drift \
-            --stack-name "$STACK_NAME" \
-            --query StackDriftDetectionId --output text)"
-          echo "Stack drift detection id: $drift_id"
-          # There is no `cloudformation wait stack-drift-detection-complete`
-          # waiter in the AWS CLI, so poll the detection status explicitly.
-          for _ in $(seq 1 120); do
-            status="$(aws cloudformation describe-stack-drift-detection-status \
-              --stack-drift-detection-id "$drift_id" \
-              --query DetectionStatus --output text)"
-            case "$status" in
-              DETECTION_COMPLETE) break ;;
-              DETECTION_FAILED) echo "Drift detection failed: $status" >&2; exit 1 ;;
-            esac
-            sleep 5
-          done
-          if [ "${status:-}" != "DETECTION_COMPLETE" ]; then
-            echo "Timed out waiting for drift detection (last status: ${status:-unknown})" >&2
-            exit 1
-          fi
-          aws cloudformation describe-stack-drift-detection-status \
-            --stack-drift-detection-id "$drift_id" \
-            > artifacts/drift-detection-status.json
-          aws cloudformation describe-stack-resource-drifts \
-            --stack-name "$STACK_NAME" \
-            --stack-resource-drift-status-filters MODIFIED DELETED \
-            > artifacts/drifted-resources.json
+          : > artifacts/drift-results.tsv
 
-      - name: Fail if any resource drifted
+          stacks=(
+            "${STACK_NAME}|required"
+            "${COGNITO_STACK_NAME}|optional"
+            "${BACKUP_STACK_NAME}|optional"
+          )
+
+          for entry in "${stacks[@]}"; do
+            IFS='|' read -r stack presence <<<"$entry"
+            stack_dir="artifacts/$stack"
+            mkdir -p "$stack_dir"
+
+            if ! aws cloudformation describe-stacks --stack-name "$stack" >/dev/null 2>&1; then
+              if [ "$presence" = required ]; then
+                echo "ERROR: required base stack $stack does not exist." >&2
+                printf '%s\t%s\t%s\n' "$stack" "MISSING" "Required stack not found" >> artifacts/drift-results.tsv
+              else
+                echo "INFO: optional stack $stack is not deployed (skipping drift check)."
+                printf '%s\t%s\t%s\n' "$stack" "NOT_DEPLOYED" "Stack not deployed" >> artifacts/drift-results.tsv
+              fi
+              continue
+            fi
+
+            drift_id="$(aws cloudformation detect-stack-drift \
+              --stack-name "$stack" \
+              --query StackDriftDetectionId --output text)"
+            echo "==> [$stack] Drift detection id: $drift_id"
+
+            # There is no `cloudformation wait stack-drift-detection-complete`
+            # waiter in the AWS CLI, so poll the detection status explicitly.
+            status=""
+            for _ in $(seq 1 120); do
+              status="$(aws cloudformation describe-stack-drift-detection-status \
+                --stack-drift-detection-id "$drift_id" \
+                --query DetectionStatus --output text)"
+              case "$status" in
+                DETECTION_COMPLETE | DETECTION_FAILED) break ;;
+              esac
+              sleep 5
+            done
+
+            aws cloudformation describe-stack-drift-detection-status \
+              --stack-drift-detection-id "$drift_id" \
+              > "$stack_dir/drift-detection-status.json"
+
+            if [ "${status:-}" != "DETECTION_COMPLETE" ]; then
+              echo "ERROR: [$stack] drift detection ended with status ${status:-TIMED_OUT}" >&2
+              printf '%s\t%s\t%s\n' "$stack" "${status:-TIMED_OUT}" "Drift detection did not complete" >> artifacts/drift-results.tsv
+              continue
+            fi
+
+            aws cloudformation describe-stack-resource-drifts \
+              --stack-name "$stack" \
+              --stack-resource-drift-status-filters MODIFIED DELETED \
+              > "$stack_dir/drifted-resources.json"
+
+            stack_drift_status="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("StackDriftStatus", "UNKNOWN"))' "$stack_dir/drift-detection-status.json")"
+            drifted_count="$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("StackResourceDrifts", [])))' "$stack_dir/drifted-resources.json")"
+            printf '%s\t%s\t%s\n' "$stack" "$stack_drift_status" "$drifted_count drifted resource(s)" >> artifacts/drift-results.tsv
+          done
+
+      - name: Summarize and fail if any resource drifted
+        if: always()
         run: |
           set -euo pipefail
           python3 - <<'PY'
           import json
+          import os
           from pathlib import Path
 
-          status = json.loads(Path("artifacts/drift-detection-status.json").read_text())
-          drifted = json.loads(Path("artifacts/drifted-resources.json").read_text()).get("StackResourceDrifts", [])
-          print(f"Stack drift status: {status.get('StackDriftStatus')} ({status.get('DetectionStatus')})")
+          results_file = Path("artifacts/drift-results.tsv")
+          if not results_file.exists():
+              raise SystemExit("FAIL: artifacts/drift-results.tsv was not generated")
 
-          if drifted:
+          rows = []
+          failures = []
+          for line in results_file.read_text().splitlines():
+              if not line.strip():
+                  continue
+              stack, status, details = line.split("\t", 2)
+              rows.append((stack, status, details))
+              stack_dir = Path("artifacts") / stack
+              drifted_file = stack_dir / "drifted-resources.json"
+              drifted = []
+              if drifted_file.exists():
+                  drifted = json.loads(drifted_file.read_text()).get("StackResourceDrifts", [])
+
+              print(f"[{stack}] {status}: {details}")
               for item in drifted:
                   print(f"  {item.get('StackResourceDriftStatus')}: {item.get('LogicalResourceId')} ({item.get('ResourceType')})")
-              raise SystemExit(f"FAIL: {len(drifted)} resource(s) drifted from the deployed template")
-          if status.get("StackDriftStatus") == "DRIFTED":
-              raise SystemExit("FAIL: CloudFormation reports the stack as DRIFTED but returned no resource details")
-          print("No MODIFIED or DELETED resources.")
+
+              if status == "NOT_DEPLOYED":
+                  continue
+              if status != "IN_SYNC" or drifted:
+                  failures.append(f"{stack} ({status}: {details})")
+
+          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+          if summary_path:
+              with open(summary_path, "a", encoding="utf-8") as fh:
+                  fh.write("### CloudFormation Stack Drift Report\n\n")
+                  fh.write("| Stack | Status | Details |\n")
+                  fh.write("|---|---|---|\n")
+                  for stack, status, details in rows:
+                      fh.write(f"| `{stack}` | **{status}** | {details} |\n")
+
+          if failures:
+              raise SystemExit("FAIL: drift check failed for: " + ", ".join(failures))
+          print("All deployed stacks are IN_SYNC with no MODIFIED or DELETED resources.")
           PY
 
       - name: Upload the drift report

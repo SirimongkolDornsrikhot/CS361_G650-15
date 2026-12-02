@@ -21,7 +21,7 @@ Examples:
   locust -f loadtest/locustfile.py --headless -u 1 -r 1 -t 30s
 
   # class step test (12 minutes)
-  LOADTEST_STEPS=1 LOADTEST_HOST=http://<alb-dns> \
+  LOADTEST_STEPS=1 LOADTEST_HOST=https://32.189.5.234.sslip.io \
   LOADTEST_ACCOUNTS_FILE=loadtest/accounts.tsv \
   locust -f loadtest/locustfile.py --headless
 """

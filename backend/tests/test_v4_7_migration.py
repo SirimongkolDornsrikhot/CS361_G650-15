@@ -14,6 +14,7 @@ def test_migration_adds_renewal_columns_and_can_run_twice(tmp_path):
     Base.metadata.create_all(engine)
     with engine.begin() as connection:  # roll the documents table back to its V4-5 shape
         connection.exec_driver_sql("DROP INDEX ix_documents_renews_document_id")
+        connection.exec_driver_sql("DROP INDEX IF EXISTS ix_documents_renewal_decided_by_user_id")
         connection.exec_driver_sql("INSERT INTO documents (id, name, cstu_status, is_published, is_deleted) "
                                    "VALUES (1, 'Old MOU', 'review', false, false)")
         with Operations(MigrationContext.configure(connection)).batch_alter_table("documents") as batch:
