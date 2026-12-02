@@ -112,6 +112,8 @@ jobs:
         run: |
           npm run lint
           npm run test:display
+          npm run test:scope
+          node tests/error-handling.cjs
           npm run build
 
   # End-to-end: V2, V3 and V4 browser tests against the real API and frontend.
@@ -142,6 +144,7 @@ jobs:
       TEST_FRONTEND_URL: http://localhost:3126
       NEXT_PUBLIC_API_URL: http://127.0.0.1:8126/api/v1
       NEXT_PUBLIC_API_BROWSER_URL: http://127.0.0.1:8126/api/v1
+      API_PROXY_TARGET: http://127.0.0.1:8126
       PLAYWRIGHT_MODULE: ${{ github.workspace }}/.tmp-v2-tools/node_modules/playwright
     steps:
       - uses: actions/checkout@v4
@@ -193,6 +196,30 @@ jobs:
           node frontend/tests/imports.cjs
           node frontend/tests/admin-lookups.cjs
           node frontend/tests/feedback-triage.cjs
+
+          kill "$api_pid" 2>/dev/null || true
+          wait "$api_pid" 2>/dev/null || true
+
+          python -c "import psycopg2; c = psycopg2.connect('postgresql://v2test:v2_local_test@127.0.0.1:5432/postgres'); c.autocommit = True; c.cursor().execute('CREATE DATABASE cstu_demo')"
+
+          export DATABASE_URL=postgresql://v2test:v2_local_test@127.0.0.1:5432/cstu_demo
+          export LOCAL_STORAGE_DIR="${{ github.workspace }}/.tmp-v3-functional/storage"
+          export AUTH_BACKEND=local
+          export LOCAL_AUTH_SECRET="ci-local-auth-secret-cs361-e2e-testing-32bytes"
+          export CREDENTIALS_FILE="${{ github.workspace }}/.tmp-v3-functional/local-auth-users.txt"
+          mkdir -p "$LOCAL_STORAGE_DIR"
+          (
+            cd backend
+            python seed_demo.py
+            python local_auth_setup.py --password-file "$CREDENTIALS_FILE"
+          )
+
+          python -m uvicorn main:app --app-dir backend --host 127.0.0.1 --port 8126 > .tmp-v2-6/api-v3.log 2>&1 &
+          api_pid=$!
+          python scripts/wait_v2_servers.py
+
+          node frontend/tests/v3-functional.cjs
+          RUN_V4_PAGES=1 node frontend/tests/v3-pages.cjs
       - name: Upload commit/environment, API transcript and role-free screenshots
         if: always()
         uses: actions/upload-artifact@v4
@@ -205,6 +232,8 @@ jobs:
             .tmp-v2-6/requests.json
             .tmp-v2-6/screenshots/
             .tmp-v2-6/ui/
+            .tmp-v2-6/v3-functional/
+            .tmp-v2-6/v3-pages/
             .tmp-v2-6/failure.png
             .tmp-v2-6/*.log
           if-no-files-found: warn

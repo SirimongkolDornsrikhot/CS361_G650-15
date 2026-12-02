@@ -127,9 +127,10 @@ const shot = (page, name) => page.screenshot({ path: path.join(output, `${name}.
       await dialog.getByLabel('ชื่อเอกสาร *').fill(agreementName);
       await dialog.getByLabel('วันที่เริ่มมีผล').fill('2026-11-01');
       await dialog.getByLabel('วันหมดอายุ').fill('2029-10-31');
-      await dialog.getByLabel('ขอบเขตความร่วมมือ').selectOption('program');
+      await dialog.getByRole('combobox', { name: 'ขอบเขตความร่วมมือ' }).selectOption('program');
       await dialog.getByRole('button', { name: 'สร้างฉบับร่าง', exact: true }).click();
       await page.getByText(`สร้างฉบับร่าง “${agreementName}” แล้ว`).waitFor({ timeout: 15000 });
+      await dialog.getByRole('tab', { name: 'ไฟล์และแหล่งที่มา' }).click();
       await dialog.getByLabel('เลือกไฟล์ PDF').setInputFiles(samplePdf);
       await dialog.getByRole('button', { name: 'อัปโหลด' }).click();
       await page.getByText('อัปโหลดไฟล์แล้ว').waitFor({ timeout: 15000 });
@@ -165,11 +166,13 @@ const shot = (page, name) => page.screenshot({ path: path.join(output, `${name}.
       await page.goto(`${base}/documents/manage`, { waitUntil: 'networkidle' });
       await page.getByRole('row', { name: new RegExp(agreementName) }).getByRole('button', { name: 'จัดการ' }).click();
       const dialog = page.getByRole('dialog');
+      await dialog.getByRole('tab', { name: 'ไฟล์และแหล่งที่มา' }).click();
       await dialog.getByLabel('ความเกี่ยวข้องกับ CSTU').selectOption('keep');
       await dialog.getByLabel('เหตุผล').fill('ทดสอบ: CSTU เป็นคู่สัญญา (ข้อมูลสมมติ)');
       await dialog.getByLabel('ลิงก์แหล่งที่มา').fill(`https://example.com/functional-test/${tag}`);
       await dialog.getByRole('button', { name: 'บันทึก', exact: true }).click();
       await page.getByText('บันทึกความเกี่ยวข้องกับ CSTU แล้ว').waitFor({ timeout: 15000 });
+      await dialog.getByRole('tab', { name: 'สถานะ' }).click();
       for (const [button, label] of [['อนุมัติ', 'อนุมัติเอกสารแล้ว'], ['เริ่มมีผล', 'เอกสารมีผลแล้ว']]) {
         await dialog.getByRole('button', { name: button, exact: true }).click();
         await page.getByText(label).waitFor({ timeout: 15000 });
@@ -232,7 +235,7 @@ const shot = (page, name) => page.screenshot({ path: path.join(output, `${name}.
       const dialog = page.getByRole('dialog');
       await dialog.getByLabel('ชื่อ-นามสกุลนักศึกษา *').fill(exchangeName);
       await dialog.getByLabel('สถาบันปลายทาง').fill('Sakuragaoka Institute of Technology');
-      await dialog.getByLabel('เลขบัญชีนักศึกษา').fill(String(ids.student));
+      await dialog.getByLabel('บัญชีนักศึกษา').selectOption(String(ids.student));
       await dialog.getByRole('button', { name: 'เพิ่ม', exact: true }).click();
       await page.getByText(`เพิ่ม “${exchangeName}” แล้ว`).waitFor({ timeout: 15000 });
 

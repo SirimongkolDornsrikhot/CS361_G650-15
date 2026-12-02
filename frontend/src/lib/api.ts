@@ -32,11 +32,28 @@ const API_TIMEOUT_MS = 5000;
 export class ApiError extends Error {
   constructor(
     message: string,
-    public readonly status?: number
+    public readonly status?: number,
+    public readonly retryAfterSeconds?: number
   ) {
     super(message);
     this.name = "ApiError";
   }
+}
+
+/** Parse Retry-After header (positive delay-seconds or future HTTP-date). */
+export function parseRetryAfter(res: Response): number | undefined {
+  const raw = res.headers.get("Retry-After")?.trim();
+  if (!raw) return undefined;
+  if (/^\d+(\.\d+)?$/.test(raw)) {
+    const secs = Number(raw);
+    return Number.isFinite(secs) && secs > 0 ? Math.ceil(secs) : undefined;
+  }
+  const dateMs = Date.parse(raw);
+  if (Number.isFinite(dateMs)) {
+    const diffSec = Math.ceil((dateMs - Date.now()) / 1000);
+    return diffSec > 0 ? diffSec : undefined;
+  }
+  return undefined;
 }
 
 /** Thai message for an API error, for forms and notices. */
@@ -51,6 +68,10 @@ export function apiErrorMessage(error: unknown): string {
     case 415: return "เลือกได้เฉพาะไฟล์ PDF";
     case 400:
     case 422: return `ข้อมูลไม่ถูกต้อง: ${error.message}`;
+    case 429:
+      return error.retryAfterSeconds
+        ? `ส่งคำขอบ่อยเกินไป กรุณารอ ${error.retryAfterSeconds} วินาทีแล้วลองอีกครั้ง`
+        : "ส่งคำขอบ่อยเกินไป กรุณารอสักครู่แล้วลองอีกครั้ง";
     case undefined: return "เชื่อมต่อระบบไม่ได้ กรุณาลองอีกครั้ง";
     default: return "เกิดข้อผิดพลาด กรุณาลองอีกครั้ง";
   }
@@ -132,7 +153,7 @@ async function apiGetOnce<T>(path: string): Promise<T> {
     });
     if (!res.ok) {
       checkUnauthorized(res.status);
-      throw new ApiError(`API ${path} -> HTTP ${res.status}`, res.status);
+      throw new ApiError(`API ${path} -> HTTP ${res.status}`, res.status, parseRetryAfter(res));
     }
     return (await res.json()) as T;
   } catch (error) {
@@ -167,7 +188,7 @@ async function apiSend<T>(method: string, path: string, body?: BodyInit, content
     });
     if (!res.ok) {
       checkUnauthorized(res.status);
-      throw new ApiError(await errorDetail(res), res.status);
+      throw new ApiError(await errorDetail(res), res.status, parseRetryAfter(res));
     }
     clearApiCache(); // lists must show the change on the next read
     return (res.status === 204 ? undefined : await res.json()) as T;
@@ -1106,7 +1127,7 @@ export async function loadAuditLogs(filters: AuditLogFilters): Promise<{ rows: A
   }
   if (!res.ok) {
     checkUnauthorized(res.status);
-    throw new ApiError(await errorDetail(res), res.status);
+    throw new ApiError(await errorDetail(res), res.status, parseRetryAfter(res));
   }
   const rows = (await res.json()) as AuditLogRow[];
   return { rows, total: Number(res.headers.get("X-Total-Count") ?? rows.length) };

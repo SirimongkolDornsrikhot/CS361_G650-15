@@ -96,6 +96,7 @@ const sidebarLinks = (page) => page.locator('aside a, nav a').allInnerTexts();
   const browser = await chromium.launch();
   const pages = {};
   let restore = null;
+  let coordPartnerId = null;
   try {
     await step('every role logs in', async () => {
       for (const role of ['public', 'student', 'coordinator', 'staff', 'admin']) pages[role] = await login(browser, role);
@@ -247,7 +248,7 @@ const sidebarLinks = (page) => page.locator('aside a, nav a').allInnerTexts();
       await page.getByText('บันทึกคำตอบแล้ว').waitFor();
       const saved = (await callApi(page, 'GET', '/feedback/manage')).data.find((f) => f.id === target.id);
       assert.equal(saved.reply, reply);
-      assert.equal(saved.status, 'ตรวจสอบแล้ว');
+      assert.equal(saved.status, 'reviewed');
       await page.getByText('บันทึกคำตอบล่าสุดเมื่อ').waitFor();
       assert.equal(await page.getByLabel('คำตอบหรือสิ่งที่ดำเนินการ').inputValue(), reply, 'form keeps the saved reply');
       await shot(page, '06-feedback-reply-saved');
@@ -264,15 +265,36 @@ const sidebarLinks = (page) => page.locator('aside a, nav a').allInnerTexts();
       const logs = await callApi(page, 'GET', `/audit-logs/?entity=feedbacks&entity_id=${target.id}`);
       assert.equal(logs.status, 200);
       const rows = Array.isArray(logs.data) ? logs.data : logs.data.items;
-      assert.ok(rows.filter((r) => r.action === 'update').length >= 3, 'reply, publish and unpublish each audited');
+      const actions = rows.map((r) => r.action);
+      assert.ok(actions.includes('update'), 'reply audited as update');
+      assert.ok(actions.includes('publish'), 'publish audited');
+      assert.ok(actions.includes('unpublish'), 'unpublish audited');
     });
 
     await v4step('/feedback: coordinator can reply but has no publish button, and the API refuses publishing', async () => {
       const page = pages.coordinator;
+      const partnerRes = await callApi(page, 'POST', '/partners/', {
+        name: `${tag} หน่วยงานผู้ประสานงาน`,
+        type: 'university',
+        country: 'Thailand',
+        country_code: 'TH',
+      });
+      assert.equal(partnerRes.status, 201, `coordinator creates owned draft partner: ${JSON.stringify(partnerRes.data)}`);
+      coordPartnerId = partnerRes.data.id;
+      const fbRes = await callApi(page, 'POST', '/feedback/', {
+        title: `${tag} ความคิดเห็นผู้ประสานงาน`,
+        comment: 'ทดสอบสิทธิ์ผู้ประสานงาน',
+        rating: 5,
+        partner_id: coordPartnerId,
+      });
+      assert.equal(fbRes.status, 201, `coordinator submits feedback for owned partner: ${JSON.stringify(fbRes.data)}`);
+
       await open(page, '/feedback');
+      await page.getByText(fbRes.data.title).first().click();
       await page.getByRole('button', { name: 'บันทึกคำตอบ' }).waitFor();
       assert.equal(await page.getByRole('button', { name: /^(เผยแพร่|หยุดเผยแพร่)$/ }).count(), 0);
       assert.equal((await callApi(page, 'PATCH', `/feedback/${restore.id}`, { is_published: true })).status, 403);
+      assert.equal((await callApi(page, 'POST', `/feedback/${fbRes.data.id}/publish`)).status, 403);
       await open(pages.student, '/feedback');
       assert.equal(await pages.student.getByRole('button', { name: 'บันทึกคำตอบ' }).count(), 0);
     });
@@ -331,9 +353,18 @@ const sidebarLinks = (page) => page.locator('aside a, nav a').allInnerTexts();
     });
   } finally {
     if (restore && pages.staff) {
-      const { id, ...body } = restore;
+      const { id, is_published, ...body } = restore;
       const back = await callApi(pages.staff, 'PATCH', `/feedback/${id}`, body);
-      console.log(back.status === 200 ? `restored feedback #${id}` : `could not restore feedback #${id}: HTTP ${back.status}`);
+      const pub = await callApi(pages.staff, 'POST', `/feedback/${id}/${is_published ? 'publish' : 'unpublish'}`);
+      console.log(
+        back.status === 200 && pub.status === 200
+          ? `restored feedback #${id}`
+          : `could not restore feedback #${id}: HTTP ${back.status}/${pub.status}`
+      );
+    }
+    if (coordPartnerId && pages.staff) {
+      const del = await callApi(pages.staff, 'DELETE', `/partners/${coordPartnerId}`);
+      console.log(del.status === 204 ? `deleted coordinator test partner #${coordPartnerId}` : `could not delete partner #${coordPartnerId}: HTTP ${del.status}`);
     }
     await browser.close();
   }
