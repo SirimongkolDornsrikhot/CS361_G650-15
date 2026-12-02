@@ -5,7 +5,7 @@
 
 ## Deploy V5 ขึ้น AWS (CloudFormation)
 
-V5 ใช้ `infra/new-account/deploy.sh` เป็นหลัก และแยก stack เป็น 4 ชุด:
+V5–V7 ใช้ `infra/new-account/deploy.sh` เป็นหลัก และแยก CloudFormation stack เป็น 3 ชุด (Amplify ถูกนำออกแล้ว):
 
 | ไฟล์ | Stack | หน้าที่ |
 |---|---|---|

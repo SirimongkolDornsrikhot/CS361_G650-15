@@ -339,7 +339,7 @@ V5 ไม่ได้เพิ่ม load balancer, Multi-AZ หรือ RDS �
 
 | เรื่อง | V4 | V5 |
 |---|---|---|
-| Infrastructure | CloudFormation ไฟล์เดียว + Console | 4 stack ย่อย, change set, drift |
+| Infrastructure | CloudFormation ไฟล์เดียว + Console | 3 stack ย่อย (`stack`, `cognito`, `backup`), change set, drift |
 | Config | `.env` ที่เขียนจากสคริปต์ | SSM Parameter Store + Secrets Manager |
 | Cognito | `provision_cognito.py` สร้าง pool | `cognito.yaml` เป็นเจ้าของ pool/client/group |
 | Frontend | Amplify (V4) | EC2/Docker + Caddy HTTPS (Amplify removed) |
@@ -355,9 +355,8 @@ V5 ไม่ได้เพิ่ม load balancer, Multi-AZ หรือ RDS �
   (แต่ schedule `cs361-backup` ถูกทดสอบแล้วว่า ENABLED และรันสำเร็จใน session ที่เปิดอยู่)
 - **Runner ยังไม่ผูก workflow backend**: V5-5 ปิด; CI `plan`/`drift` ใช้ runner
   แต่ workflow deploy backend เป็นขั้นถัดไป
-- **HTTPS ถึง browser แล้ว** ผ่าน Caddy; แต่ Caddy → frontend/backend เป็น HTTP
-  ภายใน Docker และ API `:8000` ยังเปิด HTTP สำหรับ fallback path
-  (ถ้าต้องการปิด 8000 ต้องแก้ `ApiBaseUrl`/health check และทดสอบ path อื่น)
+- **HTTPS ถึง browser แล้ว** ผ่าน Caddy; ใน V5 พอร์ต `:8000` และ `:3000` ยังเปิด HTTP สำหรับ fallback path
+  *(อัปเดต V7: ปิดพอร์ต `8000` และ `3000` จาก `0.0.0.0/0` แล้ว เหลือเฉพาะ `80`/`443` ผ่าน Caddy — ดู `v7-deploy-architecture.png`)*
 - **ไม่มี Multi-AZ/load balancer**: EC2 เครื่องเดียวและ PostgreSQL container เดียว
 - **CI workflow**: lint/cfn-guard ผ่านในเครื่องแล้ว; GitHub Actions ยังไม่รันใน session นี้
   เพราะไม่ push; ต้องตรวจผล Actions เมื่อเปิด PR
